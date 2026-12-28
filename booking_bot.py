@@ -59,6 +59,8 @@ priority_queue = asyncio.PriorityQueue()  # Очередь с приоритет
 user_sessions = {}
 active_workers = {}  # Отслеживание активных воркеров
 worker_start_times = {}  # Время начала работы воркеров
+active_tasks = {}  # Идущие задания {user_id: asyncio.Task}, через них /cancel останавливает поиск
+confirming_users = set()  # У кого уже нажата «Підтвердити»: такое задание отменять нельзя
 
 # --- НОВАЯ СИСТЕМА СОХРАНЕНИЯ СЕССИЙ ---
 # Сессии на паузе с открытым браузером, записи создаёт только save_browser_session.
@@ -150,13 +152,24 @@ async def auto_scale_workers(app: Application, headless_mode: bool):
 # --- ФУНКЦИИ УПРАВЛЕНИЯ СЕССИЯМИ ---
 
 async def close_browser(p, context):
-    """Закрывает браузер и его экземпляр Playwright. Ошибки только пишет в лог."""
-    for close in (context and context.close, p and p.stop):
-        if close:
-            try:
-                await close()
-            except Exception as e:
-                logging.warning(f"Ошибка при закрытии браузера: {e}")
+    """Закрывает браузер и его экземпляр Playwright. Ошибки только пишет в лог, /cancel закрытие не прерывает."""
+    async def close_all():
+        for close in (context and context.close, p and p.stop):
+            if close:
+                try:
+                    await close()
+                except Exception as e:
+                    logging.warning(f"Ошибка при закрытии браузера: {e}")
+
+    closing = asyncio.create_task(close_all())
+    cancelled = False
+    while not closing.done():
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            cancelled = True  # /cancel могли отправить и дважды
+    if cancelled:
+        raise asyncio.CancelledError
 
 async def save_browser_session(user_id: int, p, context, page, bot: Bot, slots_url: str) -> bool:
     """
@@ -172,11 +185,13 @@ async def save_browser_session(user_id: int, p, context, page, bot: Bot, slots_u
     # Если уже есть слишком много сохраненных сессий, закрываем самую старую
     if len(paused_sessions) >= MAX_PAUSED_SESSIONS:
         oldest_user_id = min(paused_sessions.keys(), key=lambda uid: paused_sessions[uid]['last_attempt'])
-        await close_paused_session(oldest_user_id, bot)
-        logging.info(f"Закрыта старая сессия пользователя {oldest_user_id} для освобождения места")
-        if oldest_user_id in user_sessions:
-            # Поиск для него продолжится в новом браузере
-            await task_queue.put(oldest_user_id)
+        try:
+            await close_paused_session(oldest_user_id, bot)
+            logging.info(f"Закрыта старая сессия пользователя {oldest_user_id} для освобождения места")
+        finally:
+            # Поиск для него продолжится в новом браузере, даже если текущее задание сейчас отменят
+            if oldest_user_id in user_sessions:
+                task_queue.put_nowait(oldest_user_id)
 
     try:
         page_title = await page.title()
@@ -346,6 +361,10 @@ async def create_new_session_from_persistent(user_id: int, headless: bool = True
         logging.error(f"Failed to create session from persistent state for user {user_id}: {e}")
         await close_browser(p, context)
         return None, None, None
+    except asyncio.CancelledError:
+        # Вызывающий код ещё не получил браузер и закрыть его не сможет
+        await close_browser(p, context)
+        raise
 
 async def open_slots_page(page, user_data: dict):
     """После входа открывает новую заявку и заполняет её до страницы выбора времени"""
@@ -486,9 +505,10 @@ async def get_next_rotation_user():
         user_id = await asyncio.wait_for(session_rotation_queue.get(), timeout=1.0)
         session_data = paused_sessions.get(user_id)
         
-        if not session_data:
+        # Лишняя запись в очереди: сессии уже нет или с пользователем работает другой воркер
+        if not session_data or user_id in active_tasks:
             return None
-            
+
         # Проверяем, прошло ли достаточно времени
         time_since_last = time.time() - session_data['last_attempt']
         if time_since_last < SESSION_RETRY_INTERVAL:
@@ -1600,6 +1620,7 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
                 await send_telegram_photo(bot, chat_id, path, f"Екран перед фінальним підтвердженням слоту {slot_time_text}.")
 
                 confirm_clicked = True
+                confirming_users.add(user_id)  # Снимает run_booking_session, когда результат уже известен
                 await confirm_button.click()
 
                 # 7. Очікування результату з правильними селекторами
@@ -1874,17 +1895,19 @@ async def run_booking_session(bot: Bot, user_id: int, user_data: dict, worker_id
     finally:
         if not session_paused:
             await close_browser(p, context)
+        confirming_users.discard(user_id)
 
-async def process_user_task(worker_id: int, app: Application, user_id: int, user_data: dict, headless_mode: bool):
+async def process_user_task(worker_id: int, app: Application, user_id: int, user_data: dict, headless_mode: bool, is_new: bool):
     """
-    Ведёт задание пользователя до результата или паузы.
+    Ведёт задание пользователя до результата или паузы. При /cancel прерывается через CancelledError.
 
     Повторяет запуск только при BookingResult.FAILED и SessionResetException: в этих случаях
     «Підтвердити» точно не нажималась. Любой другой результат, в том числе незнакомый, завершает задание.
     """
     chat_id = user_data['chat_id']
-    # После /cancel в user_sessions нет этих данных или лежат уже другие
-    is_cancelled = lambda: user_sessions.get(user_id) is not user_data
+    if is_new:
+        # Уведомляем пользователя о начале работы
+        await safe_send_message(app.bot, chat_id, f"🚀 **Воркер #{worker_id} начал обработку вашего задания!**\n\n📊 В очереди за вами: {task_queue.qsize()}")
 
     for attempt in range(1, MAX_SESSION_RESTARTS + 1):
         try:
@@ -1895,12 +1918,6 @@ async def process_user_task(worker_id: int, app: Application, user_id: int, user
             result = BookingResult.FAILED
             reason, delay = "Сесію було скинуто", 15
         logging.info(f"[Воркер-{worker_id}] Користувач {user_id}, спроба {attempt}/{MAX_SESSION_RESTARTS}: {result}")
-
-        if is_cancelled():
-            logging.info(f"[Воркер-{worker_id}] Завдання {user_id} скасовано.")
-            if result is BookingResult.SESSION_PAUSED:
-                await close_paused_session(user_id, app.bot, notify=False)
-            return
 
         if result is BookingResult.SESSION_PAUSED:
             return  # Данные пользователя остаются: сессию вернёт ротация
@@ -1920,12 +1937,29 @@ async def process_user_task(worker_id: int, app: Application, user_id: int, user
 
         await notify_user(app.bot, chat_id, f"🔄 {reason}. Перезапускаю... (Спроба {attempt}/{MAX_SESSION_RESTARTS})")
         await asyncio.sleep(delay)
-        if is_cancelled():
-            return
 
     logging.info(f"[Воркер-{worker_id}] Завершив роботу з користувачем {user_id}.")
-    if not is_cancelled():
-        del user_sessions[user_id]
+    user_sessions.pop(user_id, None)
+
+async def run_cancellable(worker_id: int, user_id: int, bot: Bot, coroutine):
+    """Выполняет задание пользователя так, чтобы /cancel мог его прервать, не останавливая воркера."""
+    task = asyncio.create_task(coroutine)
+    active_tasks[user_id] = task
+    try:
+        await asyncio.wait({task})
+        if task.cancelled():
+            logging.info(f"[Воркер-{worker_id}] Завдання {user_id} скасовано користувачем.")
+            # Отмена могла прийти, когда сессия уже записана на паузу
+            await close_paused_session(user_id, bot, notify=False)
+            return
+    except asyncio.CancelledError:
+        # Останавливают самого воркера: вместе с ним завершаем и задание
+        task.cancel()
+        await asyncio.wait({task})
+        raise
+    finally:
+        del active_tasks[user_id]
+    task.result()  # Пробрасывает ошибку задания воркеру
 
 async def worker(worker_id: int, app: Application, headless_mode: bool):
     logging.info(f"[Воркер-{worker_id}] запущений с поддержкой ротации сессий.")
@@ -1962,6 +1996,10 @@ async def worker(worker_id: int, app: Application, headless_mode: bool):
             source = "из очереди" if from_queue else "после паузы"
             logging.info(f"[Воркер-{worker_id}] Взяв у роботу користувача {user_id} ({source}).")
 
+            # После /cancel прежний браузер может ещё закрываться, а профиль Chrome у пользователя один
+            while user_id in active_tasks:
+                await asyncio.sleep(0.5)
+
             user_data = user_sessions.get(user_id)
             if not user_data or user_data.get('status') != 'ready':
                 logging.warning(f"[Воркер-{worker_id}] Дані для {user_id} не знайдено, завдання пропущено.")
@@ -1972,11 +2010,8 @@ async def worker(worker_id: int, app: Application, headless_mode: bool):
             worker_start_times[worker_id] = time.time()
             active_workers[worker_id] = user_id
 
-            if from_queue:
-                # Уведомляем пользователя о начале работы
-                await safe_send_message(app.bot, user_data['chat_id'], f"🚀 **Воркер #{worker_id} начал обработку вашего задания!**\n\n📊 В очереди за вами: {task_queue.qsize()}")
-
-            await process_user_task(worker_id, app, user_id, user_data, headless_mode)
+            await run_cancellable(worker_id, user_id, app.bot,
+                process_user_task(worker_id, app, user_id, user_data, headless_mode, is_new=from_queue))
 
         except (NetworkConnectionException, TemporaryNetworkException) as network_error:
             # Сюда попадают только ошибки до страницы слотов: дальше run_booking_session ставит сессию на паузу сама.
@@ -3117,8 +3152,14 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     chat_id = message_source.chat_id
 
+    if user_id in confirming_users:
+        # Запрос уже ушёл на сайт. Прервать его нельзя, а без ответа неясно, есть ли запись
+        await context.bot.send_message(chat_id,
+            "⏳ Кнопку «Підтвердити» вже натиснуто, тому скасувати завдання не можна.\n"
+            "Дочекайтеся результату. Якщо запис не потрібен, скасуйте його на сторінці 'Мої візити'.")
+        return ConversationHandler.END
+
     if user_id in user_sessions: del user_sessions[user_id]
-    await close_paused_session(user_id, context.bot, notify=False)
 
     temp_queue = []
     while not task_queue.empty():
@@ -3127,6 +3168,12 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             temp_queue.append(item)
     for item in temp_queue:
         await task_queue.put(item)
+
+    # Останавливаем идущий поиск. Браузер задание закроет само, это бывает долго, поэтому здесь не ждём
+    if user_id in active_tasks:
+        active_tasks[user_id].cancel()
+    else:
+        await close_paused_session(user_id, context.bot, notify=False)
 
     await context.bot.send_message(chat_id, "Всі ваші завдання скасовано.")
     return ConversationHandler.END
@@ -3358,6 +3405,7 @@ entry_points=[
     application.add_handler(CommandHandler("cleanup_sessions", cleanup_sessions_command))
     application.add_handler(MessageHandler(filters.Regex("^🏠 Головне меню$"), menu_command))
     application.add_handler(MessageHandler(filters.Regex("^📊 Дізнатися статус$"), status_command))
+    application.add_handler(MessageHandler(filters.Regex("^❌ Скасувати завдання$"), cancel_command))
     application.add_handler(MessageHandler(filters.Regex("^⌨️ Сховати клавіатуру$"), hide_keyboard_command))
     
     # Handler for forwarding messages to admin (must be after other text handlers)
