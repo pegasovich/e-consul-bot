@@ -3192,12 +3192,15 @@ async def perform_consular_steps(page):
     try:
         await page.wait_for_url("**/e-consul.gov.ua/visits**", timeout=10000)
         print_timestamped(f"Находимся на странице /visits. Текущий URL: {page.url}")
-        book_visit_button_selector = '#main-container > div.jss30 > div.jss32 > main > div > div:nth-child(4) > div > a'
-        await page.locator(book_visit_button_selector).wait_for(state='visible', timeout=20000)
+        # Ищем по тексту: классы вида jss30 меняются при каждой сборке сайта
+        book_visit_button = page.locator('#main-container').locator('a:visible, button:visible').filter(
+            has_text=re.compile(r"Записати(сь|ся)\s+на\s+візит", re.IGNORECASE)
+        ).first
+        await book_visit_button.wait_for(state='visible', timeout=20000)
         print_timestamped("Кнопка 'Записатись на візит' стала видимой.")
         try:
             async with page.expect_navigation(timeout=CONFIG['timeout']):
-                await page.locator(book_visit_button_selector).click(timeout=30000)
+                await book_visit_button.click(timeout=30000)
         except Exception as nav_error:
             if "closed" in str(nav_error).lower() or "target" in str(nav_error).lower():
                 print_timestamped(f"Браузер/страница закрыты во время навигации: {nav_error}")
