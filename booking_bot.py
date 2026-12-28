@@ -11,11 +11,12 @@ import sys
 import logging
 import time
 from datetime import datetime
+from enum import Enum
 from dotenv import load_dotenv
 import calendar
 import argparse
 
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, expect
+from playwright.async_api import async_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, expect
 
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot, BotCommand,
@@ -60,7 +61,9 @@ active_workers = {}  # Отслеживание активных воркеро�
 worker_start_times = {}  # Время начала работы воркеров
 
 # --- НОВАЯ СИСТЕМА СОХРАНЕНИЯ СЕССИЙ ---
-paused_sessions = {}  # Сохраненные браузерные сессии {user_id: {'context': context, 'page': page, 'last_attempt': timestamp}}
+# Сессии на паузе с открытым браузером, записи создаёт только save_browser_session.
+# Пока с сессией работает воркер, её здесь нет.
+paused_sessions = {}
 session_rotation_queue = asyncio.Queue()  # Очередь для ротации пользователей
 MAX_PAUSED_SESSIONS = 5  # Максимум одновременно сохраненных сессий
 SESSION_RETRY_INTERVAL = 180  # 3 минуты между попытками для одного пользователя
@@ -75,6 +78,18 @@ NETWORK_TIMEOUT_THRESHOLD = 30  # Порог таймаута для опред�
 PERSISTENT_SESSIONS_DIR = 'persistent_sessions'  # Директория для долговечных сессий
 PERSISTENT_SESSION_DURATION = 24 * 60 * 60  # 24 часа для persistent sessions
 ENABLE_PERSISTENT_PROFILES = True  # Включить ли persistent browser profiles
+
+
+SLOTS_PAGE = "dateAndTimeVisitInfo"  # Часть адреса страницы выбора времени
+
+
+class BookingResult(Enum):
+    """Чем закончился запуск сессии. Воркер повторяет запуск только при FAILED."""
+    SUCCESS = "слот забронирован"
+    UNCONFIRMED = "«Підтвердити» нажата, но ответ сайта не распознан"
+    SESSION_PAUSED = "сессия на паузе, браузер открыт"
+    AUTH_REQUIRED = "нужен вход пользователя"
+    FAILED = "не удалось, «Підтвердити» не нажималась"
 
 
 class SessionResetException(Exception):
@@ -134,415 +149,211 @@ async def auto_scale_workers(app: Application, headless_mode: bool):
 
 # --- ФУНКЦИИ УПРАВЛЕНИЯ СЕССИЯМИ ---
 
-async def save_browser_session(user_id: int, context, page, bot: Bot):
-    """Сохраняет браузерную сессию пользователя для последующего восстановления"""
-    
+async def close_browser(p, context):
+    """Закрывает браузер и его экземпляр Playwright. Ошибки только пишет в лог."""
+    for close in (context and context.close, p and p.stop):
+        if close:
+            try:
+                await close()
+            except Exception as e:
+                logging.warning(f"Ошибка при закрытии браузера: {e}")
+
+async def save_browser_session(user_id: int, p, context, page, bot: Bot, slots_url: str) -> bool:
+    """
+    Ставит сессию на паузу. Браузер остаётся открытым, воркер вернётся к нему через SESSION_RETRY_INTERVAL.
+
+    slots_url: адрес страницы слотов. При обрыве сети page.url указывает на страницу ошибки, поэтому он передаётся отдельно.
+    Возвращает False, если сохранять нечего. Тогда браузер закрывает вызывающий код.
+    """
+    if not slots_url or page is None or page.is_closed():
+        logging.warning(f"Сессию пользователя {user_id} нельзя поставить на паузу: страница слотов не открыта")
+        return False
+
     # Если уже есть слишком много сохраненных сессий, закрываем самую старую
     if len(paused_sessions) >= MAX_PAUSED_SESSIONS:
         oldest_user_id = min(paused_sessions.keys(), key=lambda uid: paused_sessions[uid]['last_attempt'])
         await close_paused_session(oldest_user_id, bot)
         logging.info(f"Закрыта старая сессия пользователя {oldest_user_id} для освобождения места")
-    
-    # Дополнительные проверки перед сохранением
+        if oldest_user_id in user_sessions:
+            # Поиск для него продолжится в новом браузере
+            await task_queue.put(oldest_user_id)
+
     try:
-        current_url = page.url
         page_title = await page.title()
-        
-        # Проверяем, что мы действительно на правильной странице
-        if "dateAndTimeVisitInfo" not in current_url:
-            logging.warning(f"Попытка сохранить сессию не на странице выбора слотов: {current_url}")
-            chat_id = user_sessions.get(user_id, {}).get('chat_id')
-            if chat_id:
-                await bot.send_message(chat_id, 
-                    f"⚠️ Не удается сохранить сессию - неподходящая страница.\n"
-                    f"Потребуется повторная авторизация при следующем запуске.")
-            return False
-        
-        # Проверяем доступность основных элементов страницы (не критично)
-        try:
-            calendar_container = page.locator('div[class*="scrollbar-container"]')
-            await calendar_container.wait_for(state='visible', timeout=3000)
-            logging.info(f"Календарный контейнер найден при сохранении сессии {user_id}")
-        except Exception as calendar_check_error:
-            logging.warning(f"Календарный контейнер не найден при сохранении сессии {user_id}: {calendar_check_error}")
-            # Продолжаем сохранение, но понижаем надежность
-        
-    except Exception as pre_save_error:
-        logging.error(f"Ошибка при проверке страницы перед сохранением сессии {user_id}: {pre_save_error}")
-        chat_id = user_sessions.get(user_id, {}).get('chat_id')
-        if chat_id:
-            await bot.send_message(chat_id, 
-                f"⚠️ Проблема при сохранении сессии: {str(pre_save_error)[:100]}...\n"
-                f"При следующем запуске может потребоваться повторная авторизация.")
-        # Продолжаем сохранение, но с пониженной надежностью
-        current_url = "unknown"
+    except Exception as title_error:
+        logging.warning(f"Не удалось прочитать заголовок страницы {user_id}: {title_error}")
         page_title = "unknown"
-    
-    # НОВОЕ: Сохраняем persistent session state
-    user_data = load_user_data(user_id)
-    persistent_saved = await save_persistent_session_state(user_id, context, page, user_data)
-    
+
+    user_data = user_sessions.get(user_id, {})
+
+    # Состояние на диске нужно только для ключа: для Дії и BankID его никто не читает.
+    # На странице ошибки localStorage пуст, и запись затёрла бы хорошую копию.
+    persistent_saved = False
+    if user_data.get('auth_method') == 'key' and SLOTS_PAGE in page.url:
+        persistent_saved = await save_persistent_session_state(user_id, context, page, user_data)
+
+    user_data['pause_count'] = user_data.get('pause_count', 0) + 1
     paused_sessions[user_id] = {
+        'playwright': p,
         'context': context,
         'page': page,
         'last_attempt': time.time(),
-        'attempt_count': paused_sessions.get(user_id, {}).get('attempt_count', 0) + 1,
-        'saved_url': current_url,
+        'attempt_count': user_data['pause_count'],
+        'saved_url': slots_url,
         'page_title': page_title,
-        'browser_pid': str(context.browser) if context and context.browser else "unknown",
         'persistent_state_saved': persistent_saved  # Флаг, что состояние сохранено
     }
-    
+
     # Добавляем в ротационную очередь
     await session_rotation_queue.put(user_id)
-    
-    chat_id = user_sessions.get(user_id, {}).get('chat_id')
+    logging.info(f"Сессия пользователя {user_id} сохранена (persistent: {persistent_saved}). Всего сохранено: {len(paused_sessions)}. URL: {slots_url}")
+
+    chat_id = user_data.get('chat_id')
     if chat_id:
-        # Рассчитываем предполагаемую надежность
-        reliability_estimate = "90-95%" if "dateAndTimeVisitInfo" in current_url else "60-70%"
-        if persistent_saved:
-            reliability_estimate = "95-99% (с persistent состоянием)"
-        
-        persistent_info = "🔄 Сохранено с persistent состоянием (cookies + storage)" if persistent_saved else "🔄 Обычное сохранение"
-        
-        await bot.send_message(chat_id, 
+        await notify_user(bot, chat_id,
             f"💾 **Сессия сохранена!**\n"
-            f"{persistent_info}\n"
-            f"⏰ Вернусь через {SESSION_RETRY_INTERVAL // 60} мин\n"
-            f"🎯 Ожидаемая надежность восстановления: {reliability_estimate}\n"
-            f"📍 Сохранено на странице: {page_title[:50]}...")
-    
-    logging.info(f"Сессия пользователя {user_id} сохранена (persistent: {persistent_saved}). Всего сохранено: {len(paused_sessions)}. URL: {current_url}")
+            f"Браузер остаётся открытым, повторный вход не нужен.\n"
+            f"⏰ Вернусь через {SESSION_RETRY_INTERVAL // 60} мин")
     return True
 
-async def restore_browser_session(user_id: int, bot: Bot, headless_mode: bool = True):
-    """Восстанавливает сохраненную браузерную сессию с расширенными проверками"""
-    if user_id not in paused_sessions:
-        return None, None
-    
-    session_data = paused_sessions[user_id]
+async def restore_browser_session(user_id: int, session_data: dict, bot: Bot) -> bool:
+    """
+    Проверяет, что сохранённую сессию можно продолжить: браузер открыт и пауза была не слишком долгой.
+    Не истёк ли вход, выясняет уже return_to_slots_page.
+    """
     context = session_data['context']
-    page = session_data['page']
-    
     chat_id = user_sessions.get(user_id, {}).get('chat_id')
-    user_data = load_user_data(user_id)
-    auth_method = user_data.get('auth_method', 'unknown')
-    
-    # НОВОЕ: Проверяем, было ли сохранено persistent состояние
-    has_persistent_state = session_data.get('persistent_state_saved', False)
-    
-    # Проверяем, что сессия еще активна
+    auth_method = user_sessions.get(user_id, {}).get('auth_method', 'unknown')
+    has_persistent_state = session_data['persistent_state_saved']
+
+    # 1. Браузер могли закрыть вручную. context.browser бывает None, это не ошибка
+    if session_data['page'].is_closed() or (context.browser and not context.browser.is_connected()):
+        logging.warning(f"Браузер сохраненной сессии пользователя {user_id} закрыт")
+        return False
+
+    # 2. Лимит времени на паузе зависит от способа входа, с persistent состоянием он вдвое больше
+    max_session_age = {'key': 45 * 60, 'diia': 25 * 60, 'idgov': 20 * 60}.get(auth_method, 25 * 60)
+    if has_persistent_state:
+        max_session_age *= 2
+
+    time_since_pause = time.time() - session_data['last_attempt']
+    if time_since_pause > max_session_age:
+        logging.warning(f"Сессия пользователя {user_id} слишком старая ({time_since_pause//60:.0f} мин) для метода {auth_method}")
+        if chat_id:
+            await notify_user(bot, chat_id,
+                f"⏰ Сессия сохранялась слишком долго ({time_since_pause//60:.0f} мин).\n"
+                f"Потребуется повторная авторизация.")
+        return False
+
+    if chat_id:
+        await notify_user(bot, chat_id,
+            f"🔄 **Восстанавливаю сессию...**\n"
+            f"📊 Попытка #{session_data['attempt_count']}\n"
+            f"⏱️ Возраст сессии: {time_since_pause//60:.0f} мин")
+
+    logging.info(f"Продолжаю сессию пользователя {user_id} (возраст: {time_since_pause//60:.0f} мин, метод: {auth_method}, persistent: {has_persistent_state})")
+    return True
+
+async def return_to_slots_page(page, slots_url: str) -> bool:
+    """
+    Заново открывает страницу слотов после паузы.
+    Возвращает False, если сайт увёл с неё, например на вход. Сетевые ошибки пробрасывает.
+    """
     try:
-        # 1. Базовые проверки
-        if page.is_closed():
-            logging.warning(f"Сохраненная страница пользователя {user_id} закрыта")
-            
-            # НОВОЕ: Если есть persistent состояние, пробуем создать новую сессию
-            if has_persistent_state:
-                logging.info(f"Attempting to restore session for user {user_id} from persistent state")
-                if chat_id:
-                    await bot.send_message(chat_id, 
-                        "🔄 **Восстановление из долговечной сессии**\n"
-                        "Страница закрыта, но состояние сохранено. Создаю новую сессию...")
-                
-                try:
-                    # Создаем новую сессию с persistent состоянием
-                    new_context, new_page = await create_new_session_from_persistent(user_id, headless=headless_mode)
-                    if new_context and new_page:
-                        # Обновляем данные в paused_sessions
-                        paused_sessions[user_id]['context'] = new_context
-                        paused_sessions[user_id]['page'] = new_page
-                        paused_sessions[user_id]['last_attempt'] = time.time()
-                        
-                        if chat_id:
-                            await bot.send_message(chat_id, "✅ Сессия восстановлена из долговечного состояния!")
-                        
-                        logging.info(f"Successfully restored session for user {user_id} from persistent state")
-                        return new_context, new_page
-                        
-                except Exception as restore_error:
-                    logging.error(f"Failed to restore from persistent state for user {user_id}: {restore_error}")
-                    if chat_id:
-                        await bot.send_message(chat_id, 
-                            f"❌ Не удалось восстановить из долговечного состояния: {str(restore_error)[:100]}...")
-            
-            await close_paused_session(user_id, bot)
-            return None, None
-            
-        if not context.browser.is_connected():
-            logging.warning(f"Браузер для пользователя {user_id} отключен")
-            
-            # НОВОЕ: Пробуем восстановить из persistent состояния
-            if has_persistent_state:
-                logging.info(f"Browser disconnected for user {user_id}, trying persistent restore")
-                try:
-                    new_context, new_page = await create_new_session_from_persistent(user_id, headless=headless_mode)
-                    if new_context and new_page:
-                        paused_sessions[user_id]['context'] = new_context
-                        paused_sessions[user_id]['page'] = new_page
-                        paused_sessions[user_id]['last_attempt'] = time.time()
-                        
-                        if chat_id:
-                            await bot.send_message(chat_id, "✅ Браузер переподключен с долговечным состоянием!")
-                        
-                        return new_context, new_page
-                except Exception as restore_error:
-                    logging.error(f"Failed persistent restore after browser disconnect for user {user_id}: {restore_error}")
-            
-            await close_paused_session(user_id, bot)
-            return None, None
-        
-        # 2. Проверка URL
-        current_url = page.url
-        if "dateAndTimeVisitInfo" not in current_url:
-            logging.warning(f"Сессия пользователя {user_id} перенаправлена: {current_url}")
-            
-            # Пробуем вернуться на правильную страницу
-            if "e-consul.gov.ua" in current_url and "id.e-consul.gov.ua" not in current_url:
-                try:
-                    logging.info(f"Пытаюсь восстановить навигацию для пользователя {user_id}")
-                    is_session_valid = await check_session_validity(page)
-                    if is_session_valid:
-                        # Сессия активна, но мы не на нужной странице - можем восстановить
-                        if chat_id:
-                            await bot.send_message(chat_id, 
-                                "🔄 Сессия активна, но нужно заново пройти к выбору слотов...")
-                        logging.info(f"Сессия пользователя {user_id} активна, но требует повторного заполнения форм")
-                        # Возвращаем None - нужна новая сессия, но с сохранением авторизации
-                        await close_paused_session(user_id, bot)
-                        return None, None
-                except Exception as nav_error:
-                    logging.error(f"Ошибка проверки навигации для пользователя {user_id}: {nav_error}")
-            
-            # Проверяем, нужна ли реавторизация
-            if "id.e-consul.gov.ua" in current_url:
-                # Сессия истекла, нужна реавторизация
-                if auth_method == 'key' and user_data.get('key_file_path') and user_data.get('key_password'):
-                    # Для файла-ключа можем сделать автоматическую реавторизацию
-                    logging.info(f"Попытка автоматической реавторизации с файлом-ключом для пользователя {user_id}")
-                    if chat_id:
-                        await bot.send_message(chat_id, 
-                            "🔑 **Автоматическая реавторизация**\n"
-                            "Сессия истекла, но у вас сохранен файл-ключ.\n"
-                            "Выполняю автоматическую авторизацию...")
-                    
-                    try:
-                        # Выполняем автоматическую авторизацию с ключом
-                        success = await auto_reauth_with_key(page, user_data, chat_id, bot)
-                        if success:
-                            # После успешной реавторизации возвращаемся к началу восстановления
-                            return await restore_browser_session(user_id, bot, headless_mode)
-                        else:
-                            await close_paused_session(user_id, bot)
-                            return None, None
-                    except Exception as reauth_error:
-                        logging.error(f"Ошибка автоматической реавторизации для {user_id}: {reauth_error}")
-                        if chat_id:
-                            await bot.send_message(chat_id, 
-                                f"❌ Автоматическая реавторизация не удалась: {str(reauth_error)[:100]}...")
-                        await close_paused_session(user_id, bot)
-                        return None, None
-                else:
-                    # Для других методов (Diya, BankID) требуется ручная реавторизация
-                    # НОВОЕ: Но если есть persistent состояние, пробуем его использовать
-                    if has_persistent_state:
-                        try:
-                            if chat_id:
-                                await bot.send_message(chat_id, 
-                                    "🔄 Сессия истекла, но пробую восстановить из долговечного состояния...")
-                            
-                            new_context, new_page = await create_new_session_from_persistent(user_id, headless=headless_mode)
-                            if new_context and new_page:
-                                # Проверяем, восстановилась ли авторизация
-                                is_valid = await check_session_validity(new_page)
-                                if is_valid:
-                                    paused_sessions[user_id]['context'] = new_context
-                                    paused_sessions[user_id]['page'] = new_page
-                                    paused_sessions[user_id]['last_attempt'] = time.time()
-                                    
-                                    if chat_id:
-                                        await bot.send_message(chat_id, "✅ Авторизация восстановлена из долговечного состояния!")
-                                    
-                                    return new_context, new_page
-                                else:
-                                    if chat_id:
-                                        await bot.send_message(chat_id, "❌ Долговечное состояние не содержит активную авторизацию")
-                                    await new_context.close()
-                                    
-                        except Exception as persistent_restore_error:
-                            logging.error(f"Failed to restore from persistent state for {user_id}: {persistent_restore_error}")
-                    
-                    if chat_id:
-                        auth_name = {'diia': 'Дія', 'idgov': 'BankID'}.get(auth_method, auth_method)
-                        await bot.send_message(chat_id, 
-                            f"🔐 **Требуется реавторизация через {auth_name}**\n"
-                            f"Сессия истекла. Запускаю новую сессию...")
-                    await close_paused_session(user_id, bot)
-                    return None, None
-            
-            await close_paused_session(user_id, bot)
-            return None, None
-        
-        # 3. Расширенная проверка состояния страницы
-        try:
-            # Проверяем наличие основных элементов календаря
-            calendar_container = page.locator('div[class*="scrollbar-container"]')
-            await calendar_container.wait_for(state='visible', timeout=5000)
-            
-            # Проверяем, что страница не показывает ошибки
-            error_messages = [
-                'text="Сесія закінчилася"',
-                'text="Помилка"',
-                'text="Доступ заборонено"',
-                'text="Unauthorized"'
-            ]
-            
-            for error_selector in error_messages:
-                error_element = page.locator(error_selector)
-                if await error_element.is_visible():
-                    logging.warning(f"Обнаружено сообщение об ошибке для пользователя {user_id}: {error_selector}")
-                    await close_paused_session(user_id, bot)
-                    return None, None
-                    
-        except Exception as page_check_error:
-            logging.warning(f"Не удалось проверить состояние страницы для пользователя {user_id}: {page_check_error}")
-            # Не критично, продолжаем
-        
-        # 4. Проверка времени с последней активности (с учетом типа авторизации)
-        time_since_pause = time.time() - session_data['last_attempt']
-        
-        # НОВОЕ: Увеличиваем лимиты времени для persistent sessions
-        base_time_multiplier = 2 if has_persistent_state else 1
-        
-        # Устанавливаем лимиты времени в зависимости от типа авторизации
-        if auth_method == 'key':
-            max_session_age = (45 * 60) * base_time_multiplier  # До 90 минут для файла-ключа с persistent
-            reliability_bonus = 10  # Бонус к надежности для файла-ключа
-        elif auth_method == 'diia':
-            max_session_age = (25 * 60) * base_time_multiplier  # До 50 минут для Diya с persistent
-            reliability_bonus = 0
-        elif auth_method == 'idgov':
-            max_session_age = (20 * 60) * base_time_multiplier  # До 40 минут для BankID с persistent
-            reliability_bonus = 0
-        else:
-            max_session_age = (25 * 60) * base_time_multiplier  # По умолчанию до 50 минут с persistent
-            reliability_bonus = 0
-        
-        if time_since_pause > max_session_age:
-            logging.warning(f"Сессия пользователя {user_id} слишком старая ({time_since_pause//60:.1f} мин) для метода {auth_method}")
-            if chat_id:
-                persistent_info = " (с persistent состоянием)" if has_persistent_state else ""
-                await bot.send_message(chat_id, 
-                    f"⏰ Сессия сохранялась слишком долго ({time_since_pause//60:.1f} мин) для метода авторизации {auth_method}{persistent_info}.\n"
-                    f"Потребуется повторная авторизация.")
-            await close_paused_session(user_id, bot)
-            return None, None
-        
-        # 5. Обновляем временную метку
-        session_data['last_attempt'] = time.time()
-        
-        if chat_id:
-            reliability_percent = max(50, 95 - (time_since_pause / 60) * 2 + reliability_bonus)  # Бонус для файла-ключа
-            if has_persistent_state:
-                reliability_percent = min(99, reliability_percent + 10)  # Дополнительный бонус за persistent
-                
-            auth_info = {
-                'key': 'Файл-ключ (высокая надежность)',
-                'diia': 'Diya (средняя надежность)', 
-                'idgov': 'BankID (умеренная надежность)'
-            }.get(auth_method, auth_method)
-            
-            if has_persistent_state:
-                auth_info += " + Долговечное состояние"
-            
-            await bot.send_message(chat_id, 
-                f"🔄 **Восстанавливаю сессию...**\n"
-                f"📊 Попытка #{session_data['attempt_count']}\n"
-                f"🎯 Надежность: ~{reliability_percent:.0f}%\n"
-                f"🔐 Авторизация: {auth_info}\n"
-                f"⏱️ Возраст сессии: {time_since_pause//60:.0f} мин")
-        
-        logging.info(f"Успешно восстановлена сессия пользователя {user_id} (возраст: {time_since_pause//60:.1f} мин, метод: {auth_method}, persistent: {has_persistent_state})")
-        return context, page
-        
-    except Exception as e:
-        logging.error(f"Ошибка при восстановлении сессии пользователя {user_id}: {e}")
-        if chat_id:
-            await bot.send_message(chat_id, 
-                f"❌ Не удалось восстановить сессию: {str(e)[:100]}...\nЗапускаю новую сессию с авторизацией.")
-        await close_paused_session(user_id, bot)
-        return None, None
+        await page.goto(slots_url, timeout=60000, wait_until='domcontentloaded')
+    except PlaywrightError as e:
+        if is_network_error(e):
+            raise
+        # Например, сайт начал переход на страницу входа раньше, чем загрузилась эта
+        logging.warning(f"Переход на страницу слотов прерван: {e}")
+
+    try:
+        await page.wait_for_load_state('networkidle', timeout=15000)
+    except PlaywrightTimeoutError:
+        logging.warning("Страница слотов после паузы загружается дольше обычного")
+    await page.wait_for_timeout(2000)  # Сайт переходит на вход не сразу
+
+    if SLOTS_PAGE not in page.url:
+        logging.warning(f"После паузы сайт увёл со страницы слотов: {page.url}")
+        return False
+
+    for error_text in ("Сесія закінчилася", "Помилка", "Доступ заборонено", "Unauthorized"):
+        if await page.locator(f'text="{error_text}"').first.is_visible():
+            logging.warning(f"После паузы страница слотов показывает ошибку: {error_text}")
+            return False
+    return True
 
 async def create_new_session_from_persistent(user_id: int, headless: bool = True):
-    """Создает новую сессию браузера, восстанавливая состояние из persistent storage"""
+    """
+    Создает новую сессию браузера, восстанавливая состояние из persistent storage.
+    Возвращает (playwright, context, page) или три None, если браузер не открылся.
+    """
+    p = context = None
     try:
         # Загружаем данные пользователя для проверки метода авторизации
         user_data = load_user_data(user_id)
         auth_method = user_data.get('auth_method', 'unknown')
-        
+
         p = await async_playwright().start()
         browser, context = await create_persistent_browser_context(user_id, p, False)  # Принудительно видимый режим
-        
+
         if context is None:  # Значит используется persistent context
             context = browser
-            page = await context.new_page()
-        else:
-            page = await context.new_page()
-        
+        page = await context.new_page()
+
         await page.evaluate("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        
+
         # Переходим на главную страницу перед восстановлением состояния
         await page.goto("https://e-consul.gov.ua/", timeout=60000)
         await page.wait_for_load_state('networkidle', timeout=30000)
-        
+
         # Для BankID и Diya НЕ восстанавливаем persistent состояние, так как оно быстро устаревает
         restore_success = False
         if auth_method == 'key':
             # Только для файла-ключа восстанавливаем сохраненное состояние
             restore_success = await restore_persistent_session_state(user_id, context, page)
-            
+
             if restore_success:
                 logging.info(f"Successfully restored persistent state for user {user_id} with key auth")
                 # Даем странице время на обработку восстановленных данных
                 await page.wait_for_timeout(2000)
-                
+
                 # Обновляем страницу для применения восстановленного состояния
                 await page.reload(wait_until='networkidle', timeout=30000)
         else:
             logging.info(f"Skipping persistent state restore for user {user_id} with auth method {auth_method} - creating fresh session")
-        
+
         # Проверяем, авторизован ли пользователь (только для файла-ключа)
         if auth_method == 'key' and restore_success:
             is_logged_in = await check_session_validity(page)
             if is_logged_in:
                 logging.info(f"User {user_id} is logged in after persistent restore")
                 try:
-                    # Пытаемся перейти к странице выбора времени
-                    await page.get_by_role("link", name="Запис на візит").click(timeout=10000)
-                    await page.wait_for_timeout(2000)
-                    await page.get_by_role("link", name="Записатись на візит").click(timeout=10000)
-                    await page.wait_for_timeout(2000)
-                    
-                    # Заполняем данные из сохраненного профиля пользователя
-                    if user_data:
-                        # Быстро заполняем форму до страницы выбора времени
-                        await fill_user_forms_quickly(page, user_data)
-                        logging.info(f"Successfully navigated to slot selection for user {user_id}")
-                        
+                    await open_slots_page(page, user_data)
+                    logging.info(f"Successfully navigated to slot selection for user {user_id}")
                 except Exception as navigation_error:
                     logging.warning(f"Navigation after persistent restore failed for user {user_id}: {navigation_error}")
-                    # Не критично, но сессия может потребовать ручного вмешательства
+                    # Не критично, run_booking_session войдёт заново
             else:
                 logging.warning(f"User {user_id} not logged in after persistent restore - session may have expired")
         else:
             # Для BankID/Diya или если восстановление неуспешно - просто возвращаем чистую сессию
             logging.info(f"Returning fresh session for user {user_id} with auth method {auth_method}")
-        
-        return context, page
-        
+
+        return p, context, page
+
     except Exception as e:
         logging.error(f"Failed to create session from persistent state for user {user_id}: {e}")
-        return None, None
+        await close_browser(p, context)
+        return None, None, None
+
+async def open_slots_page(page, user_data: dict):
+    """После входа открывает новую заявку и заполняет её до страницы выбора времени"""
+    await page.get_by_role("link", name="Запис на візит").click(timeout=10000)
+    await page.wait_for_timeout(2000)
+    await page.get_by_role("link", name="Записатись на візит").click(timeout=10000)
+    await page.wait_for_timeout(2000)
+    await fill_user_forms_quickly(page, user_data)
 
 async def fill_user_forms_quickly(page, user_data):
     """Быстро заполняет формы пользователя для перехода к выбору слотов"""
@@ -653,28 +464,19 @@ async def auto_reauth_with_key(page, user_data: dict, chat_id: int, bot: Bot) ->
         logging.error(f"Ошибка автоматической реавторизации: {e}")
         return False
 
-async def close_paused_session(user_id: int, bot: Bot):
-    """Закрывает сохраненную сессию"""
-    if user_id not in paused_sessions:
+async def close_paused_session(user_id: int, bot: Bot, notify: bool = True):
+    """Закрывает сохраненную сессию вместе с браузером"""
+    session_data = paused_sessions.pop(user_id, None)
+    if not session_data:
         return
-        
-    session_data = paused_sessions[user_id]
-    
-    try:
-        context = session_data['context']
-        if context and not context.browser.is_connected():
-            await context.close()
-    except Exception as e:
-        logging.error(f"Ошибка при закрытии контекста пользователя {user_id}: {e}")
-    
-    del paused_sessions[user_id]
-    
-    chat_id = user_sessions.get(user_id, {}).get('chat_id')
-    if chat_id:
-        await bot.send_message(chat_id, 
-            "⚠️ Ваша сохраненная сессия была закрыта. При следующем запуске потребуется повторная авторизация.")
-    
+
+    await close_browser(session_data['playwright'], session_data['context'])
     logging.info(f"Сессия пользователя {user_id} закрыта и удалена")
+
+    chat_id = user_sessions.get(user_id, {}).get('chat_id')
+    if notify and chat_id:
+        await notify_user(bot, chat_id,
+            "⚠️ Ваша сохраненная сессия была закрыта. При следующем запуске потребуется повторная авторизация.")
 
 async def get_next_rotation_user():
     """Получает следующего пользователя из ротационной очереди"""
@@ -1090,6 +892,13 @@ async def safe_send_message(bot: Bot, chat_id: int, message: str, context_info: 
             logging.error(f"Не удалось отправить сообщение в чат {chat_id}: {e}")
             raise
 
+async def notify_user(bot: Bot, chat_id: int, message: str):
+    """Сообщение, от которого не зависит работа: если Telegram недоступен, только пишем в лог"""
+    try:
+        await safe_send_message(bot, chat_id, message, "уведомление")
+    except Exception as e:
+        logging.warning(f"Уведомление в чат {chat_id} не отправлено: {e}")
+
 async def safe_network_operation(operation, operation_name: str, chat_id: int = None, bot: Bot = None):
     """
     Безопасное выполнение сетевой операции с автоматическим уведомлением пользователя
@@ -1132,10 +941,10 @@ async def safe_network_operation(operation, operation_name: str, chat_id: int = 
 
 async def save_screenshot(page, name, context_id, locator=None, full_page=False):
     screenshots_dir = os.path.join(BASE_SCREENSHOTS_DIR, str(context_id))
-    os.makedirs(screenshots_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = os.path.join(screenshots_dir, f"{name}_{timestamp}.png")
     try:
+        os.makedirs(screenshots_dir, exist_ok=True)
         if page.is_closed():
             logging.warning(f"[ID-{context_id}] Не вдалося зберегти знімок екрана '{name}': сторінка вже закрита.")
             return None
@@ -1388,6 +1197,9 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
     Використовує перевірену логіку з SlotVisitHelp.py (v33).
     
     allow_session_pause: Если True, при отсутствии слотов сохраняет сессию вместо бесконечного ожидания
+
+    Повертає BookingResult. Після натискання «Підтвердити» помилок не кидає: інакше воркер
+    запустив би сесію знову і міг би забронювати другий слот.
     """
     try:
         log_func("Починаю пошук та бронювання слоту за логікою SlotVisitHelp...")
@@ -1399,7 +1211,7 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
         
         while retry_attempts < max_reload_attempts:
             current_url = page.url
-            if "dateAndTimeVisitInfo" not in current_url:
+            if SLOTS_PAGE not in current_url:
                 log_func(f"ВНИМАНИЕ: Редирект со страницы поиска слотов. URL: {current_url}")
                 raise SessionResetException("Сессия сброшена - перенаправление на другую страницу")
             
@@ -1475,7 +1287,7 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
                                 f"� Обнаружено {total_active_users} других пользователей в очереди.\n"
                                 f"�🔄 Сохраняю вашу сессию и переключаюсь на них.\n"
                                 f"⏰ Вернусь к поиску через {SESSION_RETRY_INTERVAL // 60} минут.")
-                            return "PAUSE_SESSION"  # Специальный код для сохранения сессии
+                            return BookingResult.SESSION_PAUSED  # Саму сессию сохраняет run_booking_session
                         else:
                             # Нет других пользователей - продолжаем поиск без ограничений
                             log_func(f"После {retry_attempts} попыток слоты не найдены. Других пользователей нет - продолжаю поиск.")
@@ -1575,14 +1387,14 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
             await month_container_locator.wait_for(state='visible', timeout=20000)
         except PlaywrightTimeoutError:
             log_func("Тайм-аут ожидания контейнера с месяцами.")
-            return "Тайм-аут загрузки календаря"
+            return BookingResult.FAILED
         
         month_tabs_locator = month_container_locator.get_by_text(re.compile(r"^\S+ \d{4}$"))
         month_tabs_count = await month_tabs_locator.count()
 
         if month_tabs_count == 0:
              log_func("Не вдалося знайти вкладки з місяцями після завантаження контейнера.")
-             return "Календар завантажився, але вкладки місяців не знайдено"
+             return BookingResult.FAILED
         log_func(f"Знайдено {month_tabs_count} місяців для перевірки.")
 
         # 2. Ітерація по місяцях
@@ -1769,68 +1581,81 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
                 continue
 
             # 6. Фінальне підтвердження
+            confirm_clicked = False
             try:
-                confirm_button_selector = 'button#finish-button'
+                confirm_button = page.locator('button#finish-button')
                 await retry_network_operation(
-                    lambda: page.locator(confirm_button_selector).wait_for(state='visible', timeout=15000),
+                    lambda: confirm_button.wait_for(state='visible', timeout=15000),
                     context_info="ожидание кнопки подтверждения"
                 )
-                
+                # Пробный клик без нажатия: его можно повторять, а настоящий ниже делаем один раз
+                await retry_network_operation(
+                    lambda: confirm_button.click(trial=True),
+                    context_info="проверка кнопки подтверждения"
+                )
+
                 log_func("Натискаю кнопку 'Підтвердити'...")
 
                 path = await save_screenshot(page, "final_confirmation", user_id)
                 await send_telegram_photo(bot, chat_id, path, f"Екран перед фінальним підтвердженням слоту {slot_time_text}.")
 
-                await retry_network_operation(
-                    lambda: page.locator(confirm_button_selector).click(),
-                    context_info="клик по кнопке подтверждения"
-                )
-                
+                confirm_clicked = True
+                await confirm_button.click()
+
                 # 7. Очікування результату з правильними селекторами
                 processing_locator = page.locator('text="Дякуємо, ми обробляємо ваш запит"')
                 success_locator = page.locator('text="Ваш візит успішно заброньовано"')
 
                 await retry_network_operation(
-                    lambda: expect(processing_locator.or_(success_locator)).to_be_visible(timeout=60000),
+                    lambda: expect(processing_locator.or_(success_locator).first).to_be_visible(timeout=60000),
                     context_info="ожидание результата бронирования"
                 )
-                
-                if await processing_locator.is_visible():
-                    log_func("!!! УСПІХ: Запит на бронювання відправлено! !!!")
-                    final_message = "✅ **УСПІХ!** ✅\nЗапит на бронювання відправлено! Очікуйте підтвердження."
-                    await bot.send_message(chat_id, final_message)
-                    
-                    path = await save_screenshot(page, "booking_processing", user_id)
-                    await send_telegram_photo(bot, chat_id, path, "Запит на бронювання обробляється.")
-                
-                elif await success_locator.is_visible():
-                    log_func("!!! УСПІХ: Слот успішно заброньовано! !!!")
-                    final_message = "✅ **УСПІХ!** ✅\nВізит успішно заброньовано! Перевірте пошту та сторінку 'Мої візити'."
-                    await bot.send_message(chat_id, final_message)
-                    path = await save_screenshot(page, "booking_confirmed", user_id)
-                    await send_telegram_photo(bot, chat_id, path, "Візит успішно заброньовано!")
 
-                return "Успішне бронювання"
-                
-            except (NetworkConnectionException, TemporaryNetworkException) as network_error:
-                log_func(f"Сетевая ошибка при финальном подтверждении: {network_error}")
-                await bot.send_message(chat_id, 
-                    f"🌐 Проблемы с сетью при подтверждении бронирования\n"
-                    f"🔄 Слот найден и выбран, но подтверждение прервано сетевой ошибкой\n"
-                    f"⚠️ Проверьте состояние бронирования в личном кабинете")
-                raise
             except Exception as confirm_error:
                 log_func(f"Ошибка при финальном подтверждении: {confirm_error}")
+                if confirm_clicked:
+                    # Запись могла пройти, поэтому другой слот не ищем и ошибку не пробрасываем
+                    await notify_user(bot, chat_id,
+                        "⚠️ **Кнопку «Підтвердити» натиснуто, але відповідь сайту не розпізнано.**\n"
+                        "Запис міг пройти. Перевірте пошту та сторінку 'Мої візити'.\n"
+                        "Щоб не забронювати другий слот, пошук зупинено.")
+                    path = await save_screenshot(page, "booking_unconfirmed", user_id)
+                    await send_telegram_photo(bot, chat_id, path, "Екран після натискання «Підтвердити»")
+                    return BookingResult.UNCONFIRMED
+
+                if isinstance(confirm_error, (NetworkConnectionException, TemporaryNetworkException)):
+                    await notify_user(bot, chat_id,
+                        f"🌐 Проблемы с сетью перед подтверждением бронирования\n"
+                        f"🔄 Слот был выбран, но не подтверждён. Повторю поиск.")
+                    raise
                 if is_network_error(confirm_error):
                     raise NetworkConnectionException(f"Сетевая ошибка при подтверждении: {confirm_error}")
-                
+
                 # Для других ошибок пробуем продолжить поиск
                 continue
 
+            # Слот заброньовано. Помилки сповіщень уже не впливають на результат
+            log_func("!!! УСПІХ: Слот заброньовано або запит на бронювання відправлено! !!!")
+            try:
+                if await processing_locator.is_visible():
+                    final_message = "✅ **УСПІХ!** ✅\nЗапит на бронювання відправлено! Очікуйте підтвердження."
+                    screenshot_name, caption = "booking_processing", "Запит на бронювання обробляється."
+                else:
+                    final_message = "✅ **УСПІХ!** ✅\nВізит успішно заброньовано! Перевірте пошту та сторінку 'Мої візити'."
+                    screenshot_name, caption = "booking_confirmed", "Візит успішно заброньовано!"
+                await notify_user(bot, chat_id, final_message)
+                path = await save_screenshot(page, screenshot_name, user_id)
+                await send_telegram_photo(bot, chat_id, path, caption)
+            except Exception as report_error:
+                log_func(f"Слот заброньовано, але сповістити не вдалося: {report_error}")
+            return BookingResult.SUCCESS
+
         # Якщо цикл по місяцях завершився без успіху
         log_func("Перевірив усі доступні місяці, але не вдалося забронювати.")
-        return "Не вдалося забронювати"
+        return BookingResult.FAILED
 
+    except SessionResetException:
+        raise  # Перезапуском займається воркер
     except PlaywrightTimeoutError as e:
         error_message = f"Тайм-аут під час бронювання слоту: {e}"
         log_func(error_message)
@@ -1838,7 +1663,7 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
         path = await save_screenshot(page, "booking_timeout_error", user_id)
         if path:
             await send_telegram_photo(bot, chat_id, path, "Тайм-аут під час бронювання")
-        return "Тайм-аут бронювання"
+        return BookingResult.FAILED
     except Exception as e:
         error_message = f"Критична помилка під час бронювання слоту: {e}"
         log_func(error_message)
@@ -1859,504 +1684,337 @@ async def book_available_slot(page, bot, user_id, chat_id, log_func, allow_sessi
         path = await save_screenshot(page, "booking_critical_error", user_id)
         if path:
             await send_telegram_photo(bot, chat_id, path, "Критична помилка під час бронювання")
-        return f"Помилка: {e}"
+        return BookingResult.FAILED
 
-async def run_booking_session(bot: Bot, user_id: int, user_data: dict, worker_id: int, headless_mode: bool):
-    """Основна функція для запуску сесії бронювання."""
-    import time
+async def log_in(page, bot: Bot, chat_id: int, user_data: dict, log_func):
+    """Входит в кабинет способом пользователя. Возвращает None после входа или BookingResult, если войти не удалось."""
+    auth_method = user_data.get('auth_method', 'unknown')
+
+    if auth_method == 'key':
+        # Автоматическая реавторизация только для файла-ключа
+        if await auto_reauth_with_key(page, user_data, chat_id, bot):
+            return None
+        await safe_send_message(bot, chat_id, "❌ Не вдалося відновити авторизацію з файлом-ключем")
+        return BookingResult.FAILED
+
+    if auth_method not in ['idgov', 'diia', 'bankid']:
+        log_func(f"Невідомий метод авторизації: {auth_method}")
+        await safe_send_message(bot, chat_id, f"❌ Невідомий метод авторизації: {auth_method}")
+        return BookingResult.AUTH_REQUIRED
+
+    # Для BankID и Diya требуется ручная авторизация
+    auth_name = {'diia': 'Дія', 'idgov': 'BankID', 'bankid': 'BankID'}[auth_method]
+
+    if "id.e-consul.gov.ua" not in page.url:
+        # Мы не на странице авторизации, но сессия недействительна
+        log_func(f"Session expired for {auth_method}, manual reauth required")
+        await safe_send_message(bot, chat_id,
+            f"🔐 **Сесія застаріла**\n"
+            f"Потрібна повторна авторизація через {auth_name}.\n"
+            f"Будь ласка, запустіть команду /book_new знову для нової авторизації.")
+        return BookingResult.AUTH_REQUIRED
+
+    log_func(f"Need manual authorization for {auth_method}")
+    await safe_send_message(bot, chat_id,
+        f"🔐 **Авторизація через {auth_name}**\n"
+        f"Будь ласка, авторизуйтесь на відкритій сторінці браузера.\n"
+        f"Після авторизації поиск автоматически продолжится.")
+
+    # Ждем авторизации пользователя (максимум 5 минут)
+    auth_timeout = 300  # 5 минут
+    auth_start_time = time.time()
+    while time.time() - auth_start_time < auth_timeout:
+        await asyncio.sleep(10)  # Проверяем каждые 10 секунд
+        try:
+            current_url = page.url
+            if "e-consul.gov.ua" in current_url and "id.e-consul.gov.ua" not in current_url:
+                if await check_session_validity(page):
+                    log_func("Пользователь успешно авторизовался")
+                    await notify_user(bot, chat_id, "✅ Авторизация успешна! Продолжаю поиск...")
+                    return None
+        except Exception as auth_check_error:
+            log_func(f"Ошибка при проверке авторизации: {auth_check_error}")
+
+    log_func("Время ожидания авторизации истекло")
+    await safe_send_message(bot, chat_id, "⏰ Время ожидания авторизации истекло")
+    return BookingResult.AUTH_REQUIRED
+
+async def run_booking_session(bot: Bot, user_id: int, user_data: dict, worker_id: int, headless_mode: bool) -> BookingResult:
+    """
+    Основна функція для запуску сесії бронювання.
+
+    Мережеві помилки та SessionResetException передає воркеру. Вони можливі лише до натискання
+    «Підтвердити», тому повторний запуск після них не створить другого запису.
+    """
     chat_id = user_id
     log_func = lambda msg: logging.info(f"[Воркер-{worker_id}] {msg}")
-    p = context = page = browser = None
-    
+    p = context = page = None
+    slots_url = None  # Известен, если страница слотов уже открывалась
+    session_paused = False  # На паузе браузер остаётся открытым, его хранит paused_sessions
+
     try:
         log_func(f"Запускаю сесію бронювання для користувача {user_id}")
-        
-        # Імпорт Playwright
-        from playwright.async_api import async_playwright
-        p = await async_playwright().start()
-        
-        # Перевірка та відновлення браузерної сесії
-        session_result = await restore_browser_session(user_id, bot, headless_mode)
-        session_was_restored = False  # Флаг для отслеживания восстановления сессии
-        
-        if session_result and len(session_result) == 2:
-            context, page = session_result
-            browser = None  # restore_browser_session не возвращает browser
-            session_was_restored = True  # Сессия была восстановлена
-        else:
-            context, page = None, None
-        
+
+        # Забираем сохранённую сессию: пока она в работе, другие воркеры не должны её видеть
+        saved_session = paused_sessions.pop(user_id, None)
+        if saved_session:
+            p, context, page = saved_session['playwright'], saved_session['context'], saved_session['page']
+            if await restore_browser_session(user_id, saved_session, bot):
+                slots_url = saved_session['saved_url']
+            else:
+                await close_browser(p, context)
+                p = context = page = None
+        session_was_restored = page is not None
+
         if not page:
             log_func("Браузерна сесія не знайдена, створюю нову")
             await safe_send_message(bot, chat_id, "🔄 Створюю нову браузерну сесію...")
-            
+
             # Проверяем, нужно ли очистить старые persistent данные
             auth_method = user_data.get('auth_method', 'unknown')
             user_persistent_dir = os.path.join(PERSISTENT_SESSIONS_DIR, str(user_id))
             user_profile_dir = os.path.join(BASE_PROFILES_DIR, str(user_id))
-            
+
             # Для BankID и Diya очищаем старые данные, так как они быстро устаревают
             if auth_method in ['idgov', 'diia', 'bankid'] and (os.path.exists(user_persistent_dir) or os.path.exists(user_profile_dir)):
                 log_func(f"Очищаю старые persistent данные для метода авторизации {auth_method}")
                 try:
                     if os.path.exists(user_persistent_dir):
-                        import shutil
                         shutil.rmtree(user_persistent_dir)
                     if os.path.exists(user_profile_dir):
-                        import shutil
                         shutil.rmtree(user_profile_dir)
                     log_func("Старые данные успешно очищены")
                 except Exception as cleanup_error:
                     log_func(f"Ошибка при очистке старых данных: {cleanup_error}")
-            
-            session_result = await create_new_session_from_persistent(user_id, headless=headless_mode)
-            if session_result and len(session_result) == 2:
-                context, page = session_result
-                browser = None  # create_new_session_from_persistent тоже не возвращает browser
-            else:
-                context, page = None, None
-            
+
+            p, context, page = await create_new_session_from_persistent(user_id, headless=headless_mode)
             if not page:
-                error_msg = "Не вдалося створити браузерну сесію"
-                await safe_send_message(bot, chat_id, f"❌ {error_msg}")
-                return error_msg
-        
-        # Базовая проверка работоспособности браузера
-        try:
-            await page.goto("https://e-consul.gov.ua/", timeout=60000)
-        except Exception as navigation_error:
-            log_func(f"Не удалось загрузить главную страницу: {navigation_error}")
-            error_msg = "Не вдалося завантажити сайт e-consul.gov.ua"
-            await safe_send_message(bot, chat_id, f"❌ {error_msg}")
-            return error_msg
-        
-        # Перевірка валідності сесії
-        session_valid = await check_session_validity(page)
-        auth_method = user_data.get('auth_method', 'unknown')
-        
-        # ВАЖНО: Для новых сессий всегда требуется авторизация
-        if not session_was_restored:
-            log_func("Создана новая сессия - требуется авторизация")
-            session_valid = False
-        
-        if not session_valid:
-            log_func("Сесія недійсна, потрібна реавторизація")
-            
-            # Для BankID и Diya требуется ручная авторизация
-            if auth_method in ['idgov', 'diia', 'bankid']:
-                auth_name = {'diia': 'Дія', 'idgov': 'BankID', 'bankid': 'BankID'}.get(auth_method, auth_method)
-                
-                # Проверяем, на какой странице мы находимся
-                current_url = page.url
-                if "id.e-consul.gov.ua" in current_url:
-                    # Мы на странице авторизации - нужна ручная авторизация
-                    error_msg = f"Потрібна авторизація через {auth_name}"
-                    log_func(f"Need manual authorization for {auth_method}")
-                    await safe_send_message(bot, chat_id, 
-                        f"🔐 **Авторизація через {auth_name}**\n"
-                        f"Будь ласка, авторизуйтесь на відкритій сторінці браузера.\n"
-                        f"Після авторизації поиск автоматически продолжится.")
-                    
-                    # Ждем авторизации пользователя (максимум 5 минут)
-                    auth_timeout = 300  # 5 минут
-                    auth_start_time = time.time()
-                    
-                    while time.time() - auth_start_time < auth_timeout:
-                        await asyncio.sleep(10)  # Проверяем каждые 10 секунд
-                        try:
-                            current_url = page.url
-                            if "e-consul.gov.ua" in current_url and "id.e-consul.gov.ua" not in current_url:
-                                # Пользователь авторизовался
-                                session_valid = await check_session_validity(page)
-                                if session_valid:
-                                    log_func("Пользователь успешно авторизовался")
-                                    await safe_send_message(bot, chat_id, "✅ Авторизация успешна! Продолжаю поиск...")
-                                    
-                                    # ВАЖНО: После авторизации нужно перейти к форме выбора слотов
-                                    try:
-                                        log_func("Переход к форме записи после авторизации")
-                                        await safe_send_message(bot, chat_id, "🔄 Перехожу к форме записи...")
-                                        
-                                        # Переходим к записи на визит
-                                        await page.get_by_role("link", name="Запис на візит").click(timeout=10000)
-                                        await page.wait_for_timeout(2000)
-                                        await page.get_by_role("link", name="Записатись на візит").click(timeout=10000)
-                                        await page.wait_for_timeout(2000)
-                                        
-                                        # Заполняем данные из сохраненного профиля пользователя
-                                        if user_data:
-                                            await safe_send_message(bot, chat_id, "📝 Заполняю данные из профиля...")
-                                            # Быстро заполняем форму до страницы выбора времени
-                                            await fill_user_forms_quickly(page, user_data)
-                                            log_func("Successfully navigated to slot selection after auth")
-                                            await safe_send_message(bot, chat_id, "✅ Данные заполнены, начинаю поиск слотов!")
-                                        else:
-                                            log_func("No user data available for form filling")
-                                            await safe_send_message(bot, chat_id, "⚠️ Нет данных профиля для заполнения форм")
-                                            
-                                    except Exception as navigation_error:
-                                        log_func(f"Navigation after auth failed: {navigation_error}")
-                                        await safe_send_message(bot, chat_id, f"⚠️ Ошибка при переходе к форме: {str(navigation_error)[:100]}...")
-                                        # Не критично, продолжаем
-                                    
-                                    break
-                        except Exception as auth_check_error:
-                            log_func(f"Ошибка при проверке авторизации: {auth_check_error}")
-                            continue
-                    
-                    if not session_valid:
-                        error_msg = f"Время ожидания авторизации истекло"
-                        await safe_send_message(bot, chat_id, f"⏰ {error_msg}")
-                        return error_msg
-                        
-                else:
-                    # Мы не на странице авторизации, но сессия недействительна
-                    error_msg = f"Сесія застаріла. Потрібна повторна авторизація через {auth_name}"
-                    log_func(f"Session expired for {auth_method}, manual reauth required")
-                    await safe_send_message(bot, chat_id, 
-                        f"🔐 **Сесія застаріла**\n"
-                        f"Потрібна повторна авторизація через {auth_name}.\n"
-                        f"Будь ласка, запустіть команду /book_new знову для нової авторизації.")
-                    return error_msg
-                    
-            elif auth_method == 'key':
-                # Автоматическая реавторизация только для файла-ключа
-                auth_success = await auto_reauth_with_key(page, user_data, chat_id, bot)
-                if not auth_success:
-                    error_msg = "Не вдалося відновити авторизацію з файлом-ключем"
-                    await safe_send_message(bot, chat_id, f"❌ {error_msg}")
-                    return error_msg
-            else:
-                # Неизвестный метод авторизации
-                error_msg = f"Невідомий метод авторизації: {auth_method}"
-                log_func(error_msg)
-                await safe_send_message(bot, chat_id, f"❌ {error_msg}")
-                return error_msg
-        
+                await safe_send_message(bot, chat_id, "❌ Не вдалося створити браузерну сесію")
+                return BookingResult.FAILED
+
+        if session_was_restored:
+            on_slots_page = await return_to_slots_page(page, slots_url)
+        else:
+            # По ключу бот мог дойти до слотов с сохранённым входом
+            on_slots_page = SLOTS_PAGE in page.url
+
+        if not on_slots_page:
+            # Базовая проверка работоспособности браузера
+            try:
+                await page.goto("https://e-consul.gov.ua/", timeout=60000)
+            except Exception as navigation_error:
+                log_func(f"Не удалось загрузить главную страницу: {navigation_error}")
+                await safe_send_message(bot, chat_id, "❌ Не вдалося завантажити сайт e-consul.gov.ua")
+                return BookingResult.FAILED
+
+            # Перевірка валідності сесії
+            session_valid = await check_session_validity(page)
+
+            # ВАЖНО: Для новых сессий всегда требуется авторизация
+            if not session_was_restored:
+                log_func("Создана новая сессия - требуется авторизация")
+                session_valid = False
+
+            if not session_valid:
+                log_func("Сесія недійсна, потрібна реавторизація")
+                login_failure = await log_in(page, bot, chat_id, user_data, log_func)
+                if login_failure:
+                    return login_failure
+
+            # После любого входа нужно открыть заявку и дойти до страницы слотов
+            log_func("Переход к форме записи")
+            await notify_user(bot, chat_id, "🔄 Перехожу к форме записи и заполняю данные из профиля...")
+            try:
+                await open_slots_page(page, user_data)
+            except Exception as navigation_error:
+                await notify_user(bot, chat_id, f"⚠️ Ошибка при переходе к форме: {str(navigation_error)[:100]}...")
+                raise SessionResetException(f"Не удалось дойти до страницы слотов: {navigation_error}")
+            await notify_user(bot, chat_id, "✅ Данные заполнены, начинаю поиск слотов!")
+
         # Запуск бронювання
+        slots_url = page.url
         result = await book_available_slot(page, bot, user_id, chat_id, log_func)
         log_func(f"Результат бронювання: {result}")
-        
+
+        if result is BookingResult.SESSION_PAUSED:
+            session_paused = await save_browser_session(user_id, p, context, page, bot, slots_url)
+            if not session_paused:
+                raise SessionResetException("Страница закрылась раньше, чем сессию поставили на паузу")
+
         return result
-        
-    except NetworkConnectionException as network_error:
-        error_msg = f"Мережева помилка: {network_error}"
-        log_func(error_msg)
-        await safe_send_message(bot, chat_id, 
-            f"🌐 Проблеми з інтернет-соединением\n"
-            f"🔄 Система попробує відновити з'єднання автоматично...")
-        raise  # Передаємо обробку в worker function
-        
-    except TemporaryNetworkException as temp_network_error:
-        error_msg = f"Тимчасова мережева помилка: {temp_network_error}"
-        log_func(error_msg)
-        await safe_send_message(bot, chat_id, 
-            f"🌐 Тимчасові проблеми з мережею\n"
-            f"🔄 Повторна спроба через деякий час...")
-        raise  # Передаємо обробку в worker function
-        
+
+    except SessionResetException:
+        raise  # Перезапуском займається воркер
+
     except Exception as e:
-        # Перевіряємо, чи є це мережевою помилкою
-        if is_network_error(e):
-            error_msg = f"Мережева помилка (виявлена в загальному обробнику): {e}"
-            log_func(error_msg)
-            await safe_send_message(bot, chat_id, 
-                f"🌐 Проблеми з інтернет-соединением\n"
-                f"🔄 Система попробує відновити з'єднання...")
-            # Підіймаємо NetworkConnectionException для правильної обробки в worker
-            raise NetworkConnectionException(error_msg)
-        
+        is_classified = isinstance(e, (NetworkConnectionException, TemporaryNetworkException))
+        if is_classified or is_network_error(e):
+            log_func(f"Мережева помилка: {e}")
+            # Если страница слотов уже была открыта, оставляем браузер, чтобы не входить заново
+            session_paused = await save_browser_session(user_id, p, context, page, bot, slots_url)
+            if session_paused:
+                return BookingResult.SESSION_PAUSED
+            if is_classified:
+                raise
+            raise NetworkConnectionException(f"Мережева помилка: {e}")
+
         # Звичайна критична помилка
-        error_msg = f"Критична помилка під час бронювання слоту: {e}"
-        log_func(error_msg)
-        try:
-            path = await save_screenshot(page, f"error_critical_{int(time.time())}", user_id)
-            if path:
-                await send_telegram_photo(bot, chat_id, path, "Критична помилка під час бронювання")
-        except Exception as screenshot_error:
-            log_func(f"Не вдалося зробити скріншот помилки: {screenshot_error}")
-        
-        await safe_send_message(bot, chat_id, f"❗️ Сталася критична помилка: {str(e).splitlines()[0]}")
-        return error_msg
-        
-    finally:
-        # Очищаємо ресурси
+        log_func(f"Критична помилка під час бронювання слоту: {e}")
         try:
             if page:
-                await page.close()
-            if context:
-                await context.close()
-            if browser:
-                await browser.close()
-            if p:
-                await p.stop()
-        except Exception as cleanup_error:
-            log_func(f"Помилка при очищенні ресурсів: {cleanup_error}")
+                path = await save_screenshot(page, f"error_critical_{int(time.time())}", user_id)
+                if path:
+                    await send_telegram_photo(bot, chat_id, path, "Критична помилка під час бронювання")
+        except Exception as screenshot_error:
+            log_func(f"Не вдалося зробити скріншот помилки: {screenshot_error}")
+
+        await notify_user(bot, chat_id, f"❗️ Сталася критична помилка: {(str(e).splitlines() or [type(e).__name__])[0]}")
+        return BookingResult.FAILED
+
+    finally:
+        if not session_paused:
+            await close_browser(p, context)
+
+async def process_user_task(worker_id: int, app: Application, user_id: int, user_data: dict, headless_mode: bool):
+    """
+    Ведёт задание пользователя до результата или паузы.
+
+    Повторяет запуск только при BookingResult.FAILED и SessionResetException: в этих случаях
+    «Підтвердити» точно не нажималась. Любой другой результат, в том числе незнакомый, завершает задание.
+    """
+    chat_id = user_data['chat_id']
+    # После /cancel в user_sessions нет этих данных или лежат уже другие
+    is_cancelled = lambda: user_sessions.get(user_id) is not user_data
+
+    for attempt in range(1, MAX_SESSION_RESTARTS + 1):
+        try:
+            result = await run_booking_session(app.bot, user_id, user_data, worker_id, headless_mode)
+            reason, delay = "Спроба не вдалася", 10
+        except SessionResetException as e:
+            logging.warning(f"[Воркер-{worker_id}] Сесію {user_id} скинуто: {e}")
+            result = BookingResult.FAILED
+            reason, delay = "Сесію було скинуто", 15
+        logging.info(f"[Воркер-{worker_id}] Користувач {user_id}, спроба {attempt}/{MAX_SESSION_RESTARTS}: {result}")
+
+        if is_cancelled():
+            logging.info(f"[Воркер-{worker_id}] Завдання {user_id} скасовано.")
+            if result is BookingResult.SESSION_PAUSED:
+                await close_paused_session(user_id, app.bot, notify=False)
+            return
+
+        if result is BookingResult.SESSION_PAUSED:
+            return  # Данные пользователя остаются: сессию вернёт ротация
+
+        if result is not BookingResult.FAILED:
+            if not isinstance(result, BookingResult):
+                logging.error(f"[Воркер-{worker_id}] Невідомий результат для {user_id}: {result!r}. Повтору не буде.")
+                await notify_user(app.bot, chat_id,
+                    "⚠️ Не вдалося зрозуміти результат бронювання, пошук зупинено.\n"
+                    "Перевірте сторінку 'Мої візити', перш ніж запускати його знову.")
+            break
+
+        if attempt == MAX_SESSION_RESTARTS:
+            logging.error(f"Досягнуто ліміту перезапусків для {user_id}. Завдання зупинено.")
+            await notify_user(app.bot, chat_id, "Досягнуто ліміту автоматичних перезапусків. Завдання зупинено.")
+            break
+
+        await notify_user(app.bot, chat_id, f"🔄 {reason}. Перезапускаю... (Спроба {attempt}/{MAX_SESSION_RESTARTS})")
+        await asyncio.sleep(delay)
+        if is_cancelled():
+            return
+
+    logging.info(f"[Воркер-{worker_id}] Завершив роботу з користувачем {user_id}.")
+    if not is_cancelled():
+        del user_sessions[user_id]
 
 async def worker(worker_id: int, app: Application, headless_mode: bool):
-    import time
     logging.info(f"[Воркер-{worker_id}] запущений с поддержкой ротации сессий.")
-    
+
     # Добавляем счетчик пустых итераций для отладки
     empty_iterations = 0
-    
+
     while True:
+        user_id = user_data = None
+        from_queue = False
+        network_pause = 0
+
         try:
             # Сначала проверяем, есть ли пользователи для восстановления сессий
-            rotation_user_id = await get_next_rotation_user()
-            
-            if rotation_user_id:
-                logging.info(f"[Воркер-{worker_id}] Восстанавливаю сессию для пользователя {rotation_user_id}")
-                user_data = user_sessions.get(rotation_user_id)
-                
-                if user_data:
-                    empty_iterations = 0  # Сбрасываем счетчик пустых итераций
-                    worker_start_times[worker_id] = time.time()
-                    active_workers[worker_id] = rotation_user_id
-                    
-                    try:
-                        result = await run_booking_session(app.bot, rotation_user_id, user_data, worker_id, headless_mode)
-                        if result == "SUCCESS":
-                            logging.info(f"[Воркер-{worker_id}] Успешно обработал восстановленную сессию {rotation_user_id}")
-                            # Удаляем сессию только после успешного завершения
-                            if rotation_user_id in user_sessions:
-                                del user_sessions[rotation_user_id]
-                        elif result == "SESSION_PAUSED_AGAIN":
-                            logging.info(f"[Воркер-{worker_id}] Сессия {rotation_user_id} снова приостановлена")
-                            # НЕ удаляем user_sessions если сессия снова приостановлена
-                        else:
-                            logging.info(f"[Воркер-{worker_id}] Восстановленная сессия {rotation_user_id} завершена с результатом: {result}")
-                            # Удаляем только если сессия НЕ была сохранена снова
-                            if rotation_user_id in user_sessions and rotation_user_id not in paused_sessions:
-                                del user_sessions[rotation_user_id]
-                    except Exception as e:
-                        logging.error(f"[Воркер-{worker_id}] Ошибка при восстановлении сессии {rotation_user_id}: {e}")
-                    
-                    # Очищаем отслеживание
-                    if worker_id in worker_start_times:
-                        del worker_start_times[worker_id]
-                    if worker_id in active_workers:
-                        del active_workers[worker_id]
-                    
-                    continue  # Переходим к следующей итерации
-                else:
-                    logging.warning(f"[Воркер-{worker_id}] Пользователь {rotation_user_id} из ротации не найден в user_sessions")
-            
+            user_id = await get_next_rotation_user()
+
             # Если нет пользователей для восстановления, проверяем основную очередь
-            try:
-                # Используем таймаут, чтобы не блокировать воркер навечно
-                user_id = await asyncio.wait_for(task_queue.get(), timeout=5.0)
-                logging.info(f"[Воркер-{worker_id}] Взяв у роботу нового користувача {user_id}.")
-                empty_iterations = 0  # Сбрасываем счетчик пустых итераций
-                
-            except asyncio.TimeoutError:
-                # Если очередь пуста, увеличиваем счетчик и ждем немного
-                empty_iterations += 1
-                if empty_iterations % 10 == 0:  # Логируем каждые 50 секунд ожидания
-                    logging.debug(f"[Воркер-{worker_id}] Ожидает задач... (итерация {empty_iterations})")
-                    
-                    # Проверяем, не нужно ли освободить ресурсы
+            if user_id is None:
+                try:
+                    # Используем таймаут, чтобы не блокировать воркер навечно
+                    user_id = await asyncio.wait_for(task_queue.get(), timeout=5.0)
+                    from_queue = True
+                except asyncio.TimeoutError:
+                    # Если очередь пуста, увеличиваем счетчик и ждем немного
+                    empty_iterations += 1
                     if empty_iterations > 60:  # Более 5 минут простоя
-                        logging.info(f"[Воркер-{worker_id}] Долгий простой, проверяю состояние системы...")
-                        # Проверяем количество сохраненных сессий и активных воркеров
-                        saved_sessions_count = len(paused_sessions)
-                        active_workers_count = len(active_workers)
-                        queue_size = task_queue.qsize()
-                        
-                        logging.info(f"[Воркер-{worker_id}] Статус: сохраненных сессий: {saved_sessions_count}, активных воркеров: {active_workers_count}, в очереди: {queue_size}")
+                        logging.info(f"[Воркер-{worker_id}] Простаивает. Статус: сохраненных сессий: {len(paused_sessions)}, активных воркеров: {len(active_workers)}, в очереди: {task_queue.qsize()}")
                         empty_iterations = 0  # Сбрасываем счетчик
-                
-                await asyncio.sleep(1)  # Короткая пауза перед следующей проверкой
-                continue
-            
-            # Отслеживаем время начала работы и активного воркера
-            worker_start_times[worker_id] = time.time()
-            active_workers[worker_id] = user_id
-            
+
+                    await asyncio.sleep(1)  # Короткая пауза перед следующей проверкой
+                    continue
+
+            empty_iterations = 0  # Сбрасываем счетчик пустых итераций
+            source = "из очереди" if from_queue else "после паузы"
+            logging.info(f"[Воркер-{worker_id}] Взяв у роботу користувача {user_id} ({source}).")
+
             user_data = user_sessions.get(user_id)
             if not user_data or user_data.get('status') != 'ready':
                 logging.warning(f"[Воркер-{worker_id}] Дані для {user_id} не знайдено, завдання пропущено.")
-                # Очищаем отслеживание
-                if worker_id in worker_start_times:
-                    del worker_start_times[worker_id]
-                if worker_id in active_workers:
-                    del active_workers[worker_id]
-                task_queue.task_done()
+                await close_paused_session(user_id, app.bot, notify=False)
                 continue
 
-            # Уведомляем пользователя о начале работы
-            chat_id = user_data['chat_id']
-            remaining_in_queue = task_queue.qsize()
-            await safe_send_message(app.bot, chat_id, f"🚀 **Воркер #{worker_id} начал обработку вашего задания!**\n\n📊 В очереди за вами: {remaining_in_queue}")
+            # Отслеживаем время начала работы и активного воркера
+            worker_start_times[worker_id] = time.time()
+            active_workers[worker_id] = user_id
 
-            max_restarts = 3  # Уменьшаем количество перезапусков, так как теперь есть ротация
-            for attempt in range(max_restarts):
-                try:
-                    result = await run_booking_session(app.bot, user_id, user_data, worker_id, headless_mode)
-                    
-                    if result == "SUCCESS":
-                        logging.info(f"[Воркер-{worker_id}] Завдання для {user_id} успішно виконано.")
-                        break
-                    elif result == "SESSION_PAUSED":
-                        logging.info(f"[Воркер-{worker_id}] Сессия {user_id} приостановлена, переключаюсь на других пользователей.")
-                        break  # Выходим из цикла перезапусков
-                    elif result == "NO_SLOTS_RETRY":
-                        logging.info(f"[Воркер-{worker_id}] Повторная попытка для {user_id}")
-                        await asyncio.sleep(30)
-                        continue
-                    elif result and ("застаріла" in result or "реавторизац" in result or "повторна авторизація" in result):
-                        # Ошибка авторизации - не повторяем
-                        logging.info(f"[Воркер-{worker_id}] Ошибка авторизации для {user_id}: {result}")
-                        break
-                    elif result and isinstance(result, str) and result.startswith("Не вдалося"):
-                        # Другие критические ошибки - тоже не повторяем бесконечно
-                        logging.warning(f"[Воркер-{worker_id}] Критическая ошибка для {user_id}: {result}")
-                        if attempt >= 1:  # Даем одну дополнительную попытку
-                            break
-                        await asyncio.sleep(10)
-                        continue
-                        
-                except SessionResetException as e:
-                    logging.warning(f"[Воркер-{worker_id}] Перезапуск сесії для {user_id} (спроба {attempt + 1}/{max_restarts}). Причина: {e}")
-                    if attempt + 1 >= max_restarts:
-                        logging.error(f"Досягнуто ліміту перезапусків для {user_id}. Завдання зупинено.")
-                        await safe_send_message(app.bot, chat_id, "Досягнуто ліміту автоматичних перезапусків. Завдання зупинено.")
-                        break
-                    await safe_send_message(app.bot, chat_id, f"🔄 Сесію було скинуто. Перезапускаю... (Спроба {attempt + 1}/{max_restarts})")
-                    await asyncio.sleep(15)
+            if from_queue:
+                # Уведомляем пользователя о начале работы
+                await safe_send_message(app.bot, user_data['chat_id'], f"🚀 **Воркер #{worker_id} начал обработку вашего задания!**\n\n📊 В очереди за вами: {task_queue.qsize()}")
 
-            logging.info(f"[Воркер-{worker_id}] Завершив роботу з користувачем {user_id}.")
-            # Удаляем сессию только если она НЕ была сохранена для восстановления
-            if user_id in user_sessions and user_id not in paused_sessions:
-                logging.info(f"Видаляю сесію для {user_id}.")
-                del user_sessions[user_id]
-            elif user_id in paused_sessions:
-                logging.info(f"Сессия {user_id} сохранена для восстановления, не удаляю из user_sessions.")
-            
-            # Очищаем отслеживание воркера
-            if worker_id in worker_start_times:
-                del worker_start_times[worker_id]
-            if worker_id in active_workers:
-                del active_workers[worker_id]
-            
-            task_queue.task_done()
-            
-            # Проверяем необходимость автомасштабирования
-            await auto_scale_workers(app, headless_mode)
-            
-        except NetworkConnectionException as network_error:
+            await process_user_task(worker_id, app, user_id, user_data, headless_mode)
+
+        except (NetworkConnectionException, TemporaryNetworkException) as network_error:
+            # Сюда попадают только ошибки до страницы слотов: дальше run_booking_session ставит сессию на паузу сама.
+            # Браузер уже закрыт, поэтому в paused_sessions ничего не кладём, а возвращаем задание в очередь.
             logging.warning(f"[Воркер-{worker_id}] Сетевая ошибка: {network_error}")
-            # При сетевой ошибке пытаемся уведомить пользователя
-            try:
-                if 'user_data' in locals() and user_data:
-                    chat_id = user_data.get('chat_id')
-                    if chat_id:
-                        # Попытка отправить сообщение с повторными попытками
-                        await safe_send_message(app.bot, chat_id, 
-                            f"🌐 **Проблемы с интернет-соединением**\n\n"
-                            f"Воркер #{worker_id} обнаружил проблемы с сетью.\n"
-                            f"🔄 Система автоматически повторит попытку подключения...")
-            except Exception as notify_error:
-                logging.error(f"[Воркер-{worker_id}] Не удалось уведомить о сетевой ошибке: {notify_error}")
-            
-            # Сохраняем сессию пользователя в паузе для восстановления
-            try:
-                if 'user_id' in locals() and user_id:
-                    logging.info(f"[Воркер-{worker_id}] Сохраняю сессию {user_id} в паузе из-за сетевой ошибки")
-                    paused_sessions[user_id] = {
-                        'paused_at': asyncio.get_event_loop().time(),
-                        'reason': 'network_error',
-                        'worker_id': worker_id,
-                        'user_data': user_data
-                    }
-                    
-                    # Возвращаем задание в очередь для повторной обработки через некоторое время
-                    await task_queue.put(user_id)
-                    logging.info(f"[Воркер-{worker_id}] Задание {user_id} возвращено в очередь для повторной попытки")
-            except Exception as save_error:
-                logging.error(f"[Воркер-{worker_id}] Ошибка при сохранении сессии в паузе: {save_error}")
-            
-            # НЕ очищаем отслеживание воркера - он продолжает работать
-            task_queue.task_done()
-            
-            # Добавляем паузу перед следующим заданием при сетевых проблемах
-            await asyncio.sleep(30)
-            # Продолжаем работу воркера с следующим заданием (continue цикла while True)
-            continue
-            
-        except TemporaryNetworkException as temp_error:
-            logging.warning(f"[Воркер-{worker_id}] Временная сетевая ошибка: {temp_error}")
-            # При временной сетевой ошибке тоже уведомляем пользователя
-            try:
-                if 'user_data' in locals() and user_data:
-                    chat_id = user_data.get('chat_id')
-                    if chat_id:
-                        await safe_send_message(app.bot, chat_id, 
-                            f"⏳ **Временные проблемы с сетью**\n\n"
-                            f"Воркер #{worker_id} столкнулся с временными сетевыми проблемами.\n"
-                            f"🔄 Повторная попытка через несколько секунд...")
-            except Exception as notify_error:
-                logging.error(f"[Воркер-{worker_id}] Не удалось уведомить о временной сетевой ошибке: {notify_error}")
-            
-            # Сохраняем сессию для временных сетевых ошибок
-            try:
-                if 'user_id' in locals() and user_id:
-                    logging.info(f"[Воркер-{worker_id}] Сохраняю сессию {user_id} в паузе из-за временной сетевой ошибки")
-                    paused_sessions[user_id] = {
-                        'paused_at': asyncio.get_event_loop().time(),
-                        'reason': 'temporary_network_error',
-                        'worker_id': worker_id,
-                        'user_data': user_data
-                    }
-                    
-                    # Возвращаем задание в очередь для более быстрой повторной обработки
-                    await task_queue.put(user_id)
-                    logging.info(f"[Воркер-{worker_id}] Задание {user_id} возвращено в очередь для быстрой повторной попытки")
-            except Exception as save_error:
-                logging.error(f"[Воркер-{worker_id}] Ошибка при сохранении сессии при временной ошибке: {save_error}")
-            
-            # НЕ очищаем отслеживание воркера - он продолжает работать
-            task_queue.task_done()
-            
-            # Меньшая пауза для временных ошибок
-            await asyncio.sleep(15)
-            # Продолжаем работу воркера с следующим заданием (continue цикла while True)
-            continue
-            
+            network_pause = 15 if isinstance(network_error, TemporaryNetworkException) else 30
+            if user_data and user_sessions.get(user_id) is user_data:
+                await task_queue.put(user_id)
+                logging.info(f"[Воркер-{worker_id}] Задание {user_id} возвращено в очередь для повторной попытки")
+                await notify_user(app.bot, user_data['chat_id'],
+                    f"🌐 **Проблемы с интернет-соединением**\n\n"
+                    f"🔄 Задание возвращено в очередь, система повторит попытку автоматически.")
+
         except Exception as e:
-            # Проверяем, является ли это сетевой ошибкой, которая не была перехвачена выше
-            if is_network_error(e):
-                logging.warning(f"[Воркер-{worker_id}] Неклассифицированная сетевая ошибка: {e}")
-                try:
-                    if 'user_data' in locals() and user_data:
-                        chat_id = user_data.get('chat_id')
-                        if chat_id:
-                            await safe_send_message(app.bot, chat_id, 
-                                f"🌐 **Обнаружена сетевая проблема**\n\n"
-                                f"Воркер #{worker_id} столкнулся с сетевой ошибкой.\n"
-                                f"🔄 Система попытается восстановить соединение...")
-                except Exception as notify_error:
-                    logging.error(f"[Воркер-{worker_id}] Не удалось уведомить о сетевой ошибке: {notify_error}")
-                
-                # Очищаем отслеживание воркера
-                if worker_id in worker_start_times:
-                    del worker_start_times[worker_id]
-                if worker_id in active_workers:
-                    del active_workers[worker_id]
-                
+            # Незнакомая ошибка: чем закончился запуск, неизвестно, поэтому задание не повторяем
+            logging.critical(f"Критична помилка у воркері {worker_id}: {e}\n{traceback.format_exc()}")
+            if user_data and user_sessions.get(user_id) is user_data:
+                del user_sessions[user_id]
+                await notify_user(app.bot, user_data['chat_id'],
+                    "❗️ Сталася критична помилка, пошук зупинено.\n"
+                    "Перевірте сторінку 'Мої візити', перш ніж запускати його знову.")
+
+        finally:
+            # Очищаем отслеживание воркера
+            worker_start_times.pop(worker_id, None)
+            active_workers.pop(worker_id, None)
+            if from_queue:
                 task_queue.task_done()
-                
-                # Пауза при сетевых ошибках
-                await asyncio.sleep(20)
-            else:
-                # Обычная критическая ошибка
-                logging.critical(f"Критична помилка у воркері {worker_id}: {e}\n{traceback.format_exc()}")
-                # Очищаем отслеживание даже при ошибке
-                if worker_id in worker_start_times:
-                    del worker_start_times[worker_id]
-                if worker_id in active_workers:
-                    del active_workers[worker_id]
-                task_queue.task_done()
+
+        if network_pause:
+            # Добавляем паузу перед следующим заданием при сетевых проблемах
+            await asyncio.sleep(network_pause)
+        elif from_queue:
+            # Проверяем необходимость автомасштабирования
+            try:
+                await auto_scale_workers(app, headless_mode)
+            except Exception as scale_error:
+                logging.error(f"[Воркер-{worker_id}] Ошибка автомасштабирования: {scale_error}")
 
 async def update_lists_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
@@ -3053,7 +2711,7 @@ async def debug_workers_command(update: Update, context: ContextTypes.DEFAULT_TY
             seconds = work_duration % 60
             
             # Определяем что делает воркер
-            if user_id_working in paused_sessions:
+            if user_sessions.get(user_id_working, {}).get('pause_count'):
                 status = "🔄 Восстановление сессии"
             else:
                 status = "🆕 Новый пользователь"
@@ -3460,6 +3118,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = message_source.chat_id
 
     if user_id in user_sessions: del user_sessions[user_id]
+    await close_paused_session(user_id, context.bot, notify=False)
 
     temp_queue = []
     while not task_queue.empty():
