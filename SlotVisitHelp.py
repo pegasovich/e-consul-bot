@@ -79,6 +79,72 @@ def parse_jwt_token(token, silent=False):
             print_timestamped(f"⚠️ Ошибка парсинга JWT токена: {e}")
         return None
 
+async def proactive_token_refresh():
+    """
+    Проактивное обновление токена для предотвращения обрывов сессии
+    Обновляет токен если до истечения осталось менее 2 часов
+    """
+    global OAUTH_TOKENS
+    
+    if not OAUTH_TOKENS.get('access_token'):
+        return False
+    
+    try:
+        # Проверяем время истечения
+        remaining_hours = OAUTH_TOKENS.get('remaining_hours', 0)
+        
+        if remaining_hours < 2 and remaining_hours > 0:  # Менее 2 часов до истечения
+            print_timestamped(f"⚠️ До истечения токена осталось {remaining_hours:.1f} часов - обновляю...")
+            
+            # Пытаемся обновить через refresh token
+            if await refresh_jwt_token():
+                print_timestamped("✅ Токен успешно обновлен проактивно")
+                return True
+            else:
+                print_timestamped("❌ Не удалось обновить токен проактивно")
+                return False
+        elif remaining_hours <= 0:
+            print_timestamped("⚠️ Токен истек - требуется обновление")
+            return await refresh_jwt_token()
+        else:
+            print_timestamped(f"✅ Токен валиден ({remaining_hours:.1f} часов), обновление не требуется")
+            return True
+            
+    except Exception as e:
+        print_timestamped(f"❌ Ошибка проактивного обновления: {e}")
+        return False
+
+async def schedule_token_maintenance():
+    """
+    Планировщик автоматического обслуживания токенов
+    Запускается в фоне для предотвращения обрывов сессии
+    """
+    global OAUTH_TOKENS
+    
+    try:
+        print_timestamped("🔄 Запуск планировщика обслуживания токенов")
+        
+        # Обновляем каждые 2 часа или при приближении к истечению
+        refresh_interval = 2 * 3600  # 2 часа в секундах
+        
+        while True:
+            await asyncio.sleep(refresh_interval)
+            
+            print_timestamped("🔄 Плановая проверка токенов...")
+            
+            # Загружаем свежие данные
+            await load_oauth_tokens()
+            
+            # Проверяем и обновляем если нужно
+            if await proactive_token_refresh():
+                print_timestamped("✅ Плановое обслуживание токенов завершено")
+            else:
+                print_timestamped("⚠️ Требуется ручная авторизация")
+                break
+                
+    except Exception as e:
+        print_timestamped(f"❌ Ошибка планировщика токенов: {e}")
+
 async def smart_find_element(page, selectors_list, element_description="элемент", timeout=None):
     """
     Умный поиск элемента с несколькими селекторами и детальным логированием
@@ -233,6 +299,227 @@ async def intercept_oauth_tokens(page, auth_method='unknown'):
         print_timestamped(f"⚠️ Не удалось установить перехватчик: {e}")
     
     return captured_data
+
+async def resilient_session_check(page):
+    """
+    Устойчивая проверка сессии с автоматическим восстановлением
+    Проверяет сессию и пытается восстановить при обрыве
+    """
+    global OAUTH_TOKENS
+    
+    try:
+        print_timestamped("🔍 Проверка устойчивости сессии...")
+        
+        # Проверяем авторизованные элементы
+        auth_selectors = [
+            "div[data-testid='user-menu']",
+            ".user-profile",
+            "button[aria-label*='профіль']",
+            ".header-user-info",
+            "div.user-dropdown"
+        ]
+        
+        session_valid = False
+        for selector in auth_selectors:
+            try:
+                element = page.locator(selector)
+                await element.wait_for(state="visible", timeout=3000)
+                session_valid = True
+                break
+            except:
+                continue
+        
+        if session_valid:
+            print_timestamped("✅ Сессия активна")
+            return True
+        else:
+            print_timestamped("⚠️ Сессия неактивна - попытка восстановления...")
+            
+            # Пытаемся восстановить через refresh token
+            if await proactive_token_refresh():
+                print_timestamped("🔄 Токен обновлен, перезагружаю страницу...")
+                await page.reload()
+                await page.wait_for_load_state("networkidle")
+                
+                # Повторная проверка
+                for selector in auth_selectors:
+                    try:
+                        element = page.locator(selector)
+                        await element.wait_for(state="visible", timeout=3000)
+                        print_timestamped("✅ Сессия восстановлена после обновления токена")
+                        return True
+                    except:
+                        continue
+            
+            print_timestamped("❌ Не удалось восстановить сессию - требуется авторизация")
+            return False
+            
+    except Exception as e:
+        print_timestamped(f"❌ Ошибка проверки устойчивости сессии: {e}")
+        return False
+
+async def setup_session_monitoring(page):
+    """
+    Настройка мониторинга сессии для раннего обнаружения обрывов
+    """
+    try:
+        print_timestamped("🔧 Настройка мониторинга сессии...")
+        
+        # Перехватываем ответы для отслеживания ошибок авторизации
+        async def response_handler(response):
+            if response.status == 401:
+                print_timestamped("⚠️ Обнаружен 401 Unauthorized - сессия оборвана")
+                # Автоматически пытаемся восстановить
+                asyncio.create_task(handle_session_break(page))
+            elif response.status == 403:
+                print_timestamped("⚠️ Обнаружен 403 Forbidden - проблемы доступа")
+            elif "/auth" in response.url and response.status == 200:
+                print_timestamped("🔄 Обнаружена переадресация на авторизацию")
+        
+        page.on("response", response_handler)
+        print_timestamped("✅ Мониторинг сессии настроен")
+        
+    except Exception as e:
+        print_timestamped(f"❌ Ошибка настройки мониторинга: {e}")
+
+async def handle_session_break(page):
+    """
+    Обработчик обрыва сессии - автоматическое восстановление
+    """
+    try:
+        print_timestamped("🚨 Обработка обрыва сессии...")
+        
+        # Проверяем можем ли восстановить через refresh token
+        if await proactive_token_refresh():
+            print_timestamped("🔄 Токен обновлен после обрыва")
+            
+            # Пытаемся извлечь токены из браузера после обновления
+            await extract_tokens_from_browser(page)
+            
+            # Перезагружаем страницу
+            await page.reload()
+            await page.wait_for_load_state("networkidle")
+            
+            print_timestamped("✅ Сессия восстановлена после обрыва")
+            return True
+        else:
+            print_timestamped("❌ Не удалось восстановить сессию - требуется новая авторизация")
+            return False
+            
+    except Exception as e:
+        print_timestamped(f"❌ Ошибка восстановления сессии: {e}")
+        return False
+
+def get_safe_hours_window():
+    """
+    Определяет безопасное окно для работы с e-consul
+    Возвращает периоды когда меньше вероятность принудительных отключений
+    """
+    from datetime import datetime, time
+    
+    current_time = datetime.now().time()
+    
+    # Определяем опасные зоны (вероятность отключения)
+    danger_zones = [
+        (time(22, 0), time(6, 0)),   # Ночное отключение
+        (time(12, 0), time(14, 0)),  # Обеденный перерыв серверов
+        (time(17, 30), time(18, 30)) # Конец рабочего дня
+    ]
+    
+    # Безопасные окна
+    safe_windows = [
+        (time(6, 0), time(12, 0)),   # Утро
+        (time(14, 0), time(17, 30)), # После обеда
+        (time(18, 30), time(22, 0))  # Вечер
+    ]
+    
+    print_timestamped(f"🕐 Текущее время: {current_time}")
+    
+    # Проверяем текущий статус
+    is_safe = True
+    for start, end in danger_zones:
+        if start <= end:  # Обычный интервал
+            if start <= current_time <= end:
+                is_safe = False
+                break
+        else:  # Переход через полночь
+            if current_time >= start or current_time <= end:
+                is_safe = False
+                break
+    
+    if is_safe:
+        print_timestamped("✅ Текущее время безопасно для работы")
+    else:
+        print_timestamped("⚠️ Текущее время в зоне риска отключений")
+        
+        # Находим ближайшее безопасное окно
+        next_safe = None
+        for start, end in safe_windows:
+            if current_time < start:
+                next_safe = start
+                break
+        
+        if next_safe:
+            print_timestamped(f"🕐 Следующее безопасное окно: {next_safe}")
+        else:
+            print_timestamped("🕐 Следующее безопасное окно: завтра в 06:00")
+    
+    return is_safe
+
+async def wait_for_safe_window(max_wait_minutes=30):
+    """
+    Ожидает безопасного окна для работы или максимального времени ожидания
+    """
+    if get_safe_hours_window():
+        return True
+    
+    print_timestamped(f"⏳ Ожидание безопасного окна (макс. {max_wait_minutes} минут)...")
+    
+    wait_time = 0
+    while wait_time < max_wait_minutes * 60:
+        await asyncio.sleep(60)  # Проверяем каждую минуту
+        wait_time += 60
+        
+        if get_safe_hours_window():
+            print_timestamped("✅ Безопасное окно открылось!")
+            return True
+    
+    print_timestamped("⚠️ Превышено время ожидания, продолжаю в текущем окне")
+    return False
+
+def calculate_session_budget():
+    """
+    Рассчитывает бюджет времени до следующего вероятного отключения
+    """
+    from datetime import datetime, time, timedelta
+    
+    now = datetime.now()
+    current_time = now.time()
+    
+    # Находим следующую опасную зону
+    danger_times = [
+        time(22, 0),  # Ночное отключение
+        time(12, 0),  # Обеденный перерыв
+    ]
+    
+    next_danger = None
+    for danger_time in danger_times:
+        if current_time < danger_time:
+            next_danger = datetime.combine(now.date(), danger_time)
+            break
+    
+    if not next_danger:
+        # Все опасные зоны сегодня прошли, берем завтрашнее ночное отключение
+        tomorrow = now.date() + timedelta(days=1)
+        next_danger = datetime.combine(tomorrow, time(22, 0))
+    
+    time_budget = next_danger - now
+    hours_budget = time_budget.total_seconds() / 3600
+    
+    print_timestamped(f"⏰ Бюджет времени до отключения: {hours_budget:.1f} часов")
+    print_timestamped(f"🚨 Следующее вероятное отключение: {next_danger}")
+    
+    return hours_budget, next_danger
 
 async def extract_tokens_from_browser(page):
     """
@@ -3572,6 +3859,28 @@ async def check_session_validity(page):
         print_timestamped(f"Ошибка при проверке валидности сессии: {e}")
         return False
 
+async def periodic_token_maintenance():
+    """Периодическое обслуживание токенов в фоне"""
+    while True:
+        try:
+            await asyncio.sleep(30 * 60)  # каждые 30 минут
+            print_timestamped("🔄 Фоновая проверка состояния токенов...")
+            
+            # Проверяем необходимость обновления
+            await proactive_token_refresh()
+            
+            # Проверяем безопасное время
+            safe_window = get_safe_hours_window()
+            if not safe_window['is_safe']:
+                print_timestamped(f"⚠️ Вошли в небезопасное окно: {safe_window['danger_reason']}")
+                
+        except asyncio.CancelledError:
+            print_timestamped("🔄 Фоновое обслуживание токенов остановлено")
+            break
+        except Exception as e:
+            print_timestamped(f"❌ Ошибка в фоновом обслуживании токенов: {e}")
+
+
 async def try_access(browser, page):
     """
     Основная функция для попытки доступа к сайту, обработки блокировок
@@ -3662,6 +3971,9 @@ async def main():
     parser.add_argument('--test-browser-refresh', action='store_true', help="Тестировать refresh token через браузер.")
     parser.add_argument('--test-session-restore', action='store_true', help="Тестировать refresh через восстановление сессии.")
     parser.add_argument('--show-rotation-log', action='store_true', help="Показать историю ротации access/refresh токенов.")
+    parser.add_argument('--resilient-mode', action='store_true', help="Включить устойчивый режим с автообновлением токенов.")
+    parser.add_argument('--safe-hours-only', action='store_true', help="Работать только в безопасные часы (избегать ночных отключений).")
+    parser.add_argument('--proactive-refresh', action='store_true', help="Включить проактивное обновление токенов каждые 2 часа.")
     parser.add_argument('--wait-until-expired', action='store_true', help="Дождаться истечения и сразу проверить автоматическое обновление.")
 
     args = parser.parse_args()
@@ -3794,6 +4106,29 @@ async def main():
     # Показываем статус OAuth пользователю
     await show_oauth_status()
 
+    # 🛡️ ИНИЦИАЛИЗАЦИЯ УСТОЙЧИВОГО РЕЖИМА
+    if args.resilient_mode:
+        print_timestamped("🛡️ Устойчивый режим активирован")
+        
+        # Проверка безопасных часов
+        if args.safe_hours_only:
+            safe_window = get_safe_hours_window()
+            if not safe_window['is_safe']:
+                print_timestamped(f"⚠️ Небезопасное время! Опасность: {safe_window['danger_reason']}")
+                print_timestamped(f"⏰ Следующее безопасное окно: {safe_window['next_safe_window']}")
+                print_timestamped("Рекомендация: запустите позже или уберите --safe-hours-only")
+                return
+            else:
+                print_timestamped(f"✅ Безопасное время: {safe_window['current_window']}")
+        
+        # Проактивное обновление токенов
+        if args.proactive_refresh and oauth_loaded:
+            print_timestamped("🔄 Проверяю необходимость проактивного обновления токена...")
+            await proactive_token_refresh()
+        
+        # Настройка мониторинга сессии
+        print_timestamped("📡 Мониторинг сессии будет настроен после создания браузера...")
+
     if args.manual_mode:
         run_headless_browser = False
         print_timestamped("Manual mode включен, браузер будет запущен в видимом режиме.")
@@ -3808,6 +4143,11 @@ async def main():
 
         try:
             print_timestamped("="*20 + " НАЧАЛО НОВОЙ ПОПЫТКИ " + "="*20)
+            
+            # 🛡️ УСТОЙЧИВАЯ ПРОВЕРКА СЕССИИ будет выполнена после создания браузера
+            if args.resilient_mode:
+                print_timestamped("🛡️ Устойчивая проверка сессии будет выполнена после создания браузера...")
+            
             playwright_instance = await async_playwright().start()
             browser = await playwright_instance.chromium.launch(
                 headless=run_headless_browser,
@@ -3822,6 +4162,16 @@ async def main():
                 context = await browser.new_context(locale="uk-UA", user_agent=CONFIG['user_agent'], timezone_id="Europe/Kiev")
 
             page = await context.new_page()
+            
+            # �️ НАСТРОЙКА МОНИТОРИНГА СЕССИИ (если включен resilient-mode)
+            if args.resilient_mode:
+                await setup_session_monitoring(page)
+            
+            # �🔄 ПРОАКТИВНОЕ ОБНОВЛЕНИЕ В ПРОЦЕССЕ РАБОТЫ (если включено)
+            if args.proactive_refresh and oauth_loaded:
+                # Периодически проверяем токены в фоне (каждые 30 минут основного цикла)
+                asyncio.create_task(periodic_token_maintenance())
+            
             result = await try_access(browser, page)
 
             if result and "Успешное автоматическое бронирование" in result:
