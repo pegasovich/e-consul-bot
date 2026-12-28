@@ -10,6 +10,7 @@ from telegram.error import TelegramError
 import sys
 import argparse
 import re
+from urllib.parse import urlparse
 import json # Добавлен импорт для работы с JSON
 import calendar # Импорт для генерации календаря
 import shutil # ИЗМЕНЕНИЕ: Добавлен для копирования файлов
@@ -1568,6 +1569,10 @@ async def save_oauth_tokens():
                     previous = json.load(pf)
             except Exception:
                 previous = {}
+                # В файле не токены: откладываем его в сторону, а не затираем
+                backup_path = f"{tokens_file}.{datetime.now().strftime('%Y%m%d_%H%M%S')}.bak"
+                os.replace(tokens_file, backup_path)
+                print_timestamped(f"⚠️ {tokens_file} не читается как JSON, сохранён как {backup_path}")
         
         # Убираем None значения перед сохранением
         clean_tokens = {k: v for k, v in OAUTH_TOKENS.items() if v is not None}
@@ -3160,12 +3165,12 @@ async def perform_consular_steps(page):
     try:
         await page.wait_for_url("**/e-consul.gov.ua/messages**", timeout=20000)
         print_timestamped(f"Находимся на странице /messages. Текущий URL: {page.url}")
-        visit_record_nav_selector = '#main-container > div > div > header > div.jss44 > div > div.jss38 > a'
-        await page.locator(visit_record_nav_selector).wait_for(state='visible', timeout=15000)
+        visit_record_nav_selector = '#main-container header a[href$="/visits"], #main-container > div > div > header > div.jss44 > div > div.jss38 > a'
+        await page.locator(visit_record_nav_selector).first.wait_for(state='visible', timeout=15000)
         print_timestamped("Элемент 'Запис на візит' в навигации стал видимым.")
         try:
             async with page.expect_navigation(url="**/e-consul.gov.ua/visits**", timeout=CONFIG['timeout']):
-                await page.locator(visit_record_nav_selector).click(timeout=20000)
+                await page.locator(visit_record_nav_selector).first.click(timeout=20000)
         except Exception as nav_error:
             if "closed" in str(nav_error).lower() or "target" in str(nav_error).lower():
                 print_timestamped(f"Браузер/страница закрыты во время навигации: {nav_error}")
@@ -3822,40 +3827,248 @@ async def perform_consular_steps(page):
     return "Automation completed successfully!"
 
 
-async def check_session_validity(page):
+# --- ОТСЛЕЖИВАНИЕ ТОКЕНА СЕССИИ ---
+# Сайт держит токен в localStorage['token'] и сам заменяет его, когда сервер присылает
+# новый в заголовке ответа new_token. Бот токен не продлевает, а только сохраняет на диск
+# то, что сейчас лежит в браузере, чтобы перезапуск не возвращал его к старому токену.
+SITE_HOST = 'e-consul.gov.ua'
+API_HOST = 'my.e-consul.gov.ua'
+LOGIN_HOST = 'id.e-consul.gov.ua'
+TOKEN_SYNC_INTERVAL_SECONDS = 30
+ALIVE_LOG_INTERVAL_SECONDS = 3600
+SESSION_PERSIST_LOCK = asyncio.Lock()
+# Пока идёт вход, фон не пишет токен: иначе новый вход запишется как продление старой сессии
+LOGIN_IN_PROGRESS = False
+
+
+def _token_times(token):
+    """Возвращает (iat, exp) из JWT или (None, None), если это не JWT."""
+    try:
+        import base64
+        payload = token.split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        return data.get('iat'), data.get('exp')
+    except Exception:
+        return None, None
+
+
+def _lifetime_log_path():
+    return os.path.join(CONFIG['base_keys_dir'], 'token_lifetime.jsonl')
+
+
+def log_token_event(event, token, **extra):
+    """
+    Пишет событие сессии в token_lifetime.jsonl. Сам токен не пишется, только его отпечаток.
+    События: login, restored, renewed, alive, rejected (сервер ответил 401), login_required.
+    """
+    try:
+        iat, exp = _token_times(token)
+        now = datetime.now()
+        login_at = OAUTH_TOKENS.get('login_at')
+        record = {
+            'ts': now.isoformat(timespec='seconds'),
+            'event': event,
+            'token_fp': _token_fingerprint(token),
+            'issued_at': datetime.fromtimestamp(iat).isoformat() if iat else None,
+            'expires_at': datetime.fromtimestamp(exp).isoformat() if exp else None,
+            'token_lifetime_h': round((exp - iat) / 3600, 2) if iat and exp else None,
+            'login_at': login_at,
+            'hours_since_login': round((now - datetime.fromisoformat(login_at)).total_seconds() / 3600, 2) if login_at else None,
+            **extra,
+        }
+        os.makedirs(CONFIG['base_keys_dir'], exist_ok=True)
+        with open(_lifetime_log_path(), 'a', encoding='utf-8') as lf:
+            lf.write(json.dumps(record, ensure_ascii=False) + "\n")
+        print_timestamped(f"📝 Сессия: {event}, часов с момента входа: {record['hours_since_login']}, токен до: {record['expires_at']}")
+    except Exception as e:
+        print_timestamped(f"⚠️ Не удалось записать событие сессии: {e}")
+
+
+def show_session_lifetime():
+    """Печатает, сколько прожила каждая сессия, по данным token_lifetime.jsonl."""
+    if not os.path.exists(_lifetime_log_path()):
+        print_timestamped("Записей о сроках сессий пока нет.")
+        return
+    sessions = {}
+    with open(_lifetime_log_path(), 'r', encoding='utf-8') as lf:
+        for line in lf:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sessions.setdefault(record.get('login_at'), []).append(record)
+    for login_at, records in sessions.items():
+        ended = [r for r in records if r['event'] in ('rejected', 'login_required')]
+        alive = [r for r in records if r['event'] not in ('rejected', 'login_required')]
+        renewed = sum(r['event'] == 'renewed' for r in records)
+        alive_h = alive[-1]['hours_since_login'] if alive else 0
+        end_text = f"закончилась не позже {ended[0]['hours_since_login']} ч" if ended else "конец не зафиксирован"
+        print_timestamped(f"Вход {login_at}: точно работала {alive_h} ч, {end_text}, продлений токена: {renewed}")
+
+
+async def read_browser_token(page):
+    """Возвращает токен сайта из localStorage или None, если открыта не страница e-consul."""
+    try:
+        if page.is_closed() or urlparse(page.url).hostname != SITE_HOST:
+            return None
+        token = await page.evaluate("() => localStorage.getItem('token')")
+        return token if token and token.count('.') == 2 else None
+    except Exception:
+        # Страница в процессе перехода: прочитаем при следующей проверке
+        return None
+
+
+async def persist_session(page, event='renewed'):
+    """
+    Сохраняет на диск текущий токен браузера и состояние сессии.
+    Без изменений в токене ничего не пишет (кроме событий login и restored).
+    """
+    async with SESSION_PERSIST_LOCK:
+        if LOGIN_IN_PROGRESS and event != 'login':
+            return False
+        token = await read_browser_token(page)
+        if not token:
+            return False
+
+        state_path = CONFIG['storage_state_path']
+        changed = token != OAUTH_TOKENS.get('access_token')
+        if not changed and event == 'renewed' and os.path.exists(state_path):
+            return True
+
+        iat, _ = _token_times(token)
+        if event == 'login':
+            OAUTH_TOKENS['login_at'] = datetime.now().isoformat(timespec='seconds')
+        elif not OAUTH_TOKENS.get('login_at'):
+            # Момент входа неизвестен: ближайшая оценка это время выдачи токена
+            OAUTH_TOKENS['login_at'] = datetime.fromtimestamp(iat).isoformat() if iat else datetime.now().isoformat(timespec='seconds')
+
+        OAUTH_TOKENS.update({
+            'access_token': token,
+            'method': 'browser_extracted',
+            'extracted_from': 'localStorage',
+            'storage_key': 'token',
+            'timestamp': datetime.now().isoformat(),
+        })
+        OAUTH_TOKENS.update(parse_jwt_token(token, silent=True) or {})
+        await save_oauth_tokens()
+
+        # Пишем через временный файл, чтобы сбой посреди записи не испортил рабочую сессию
+        temp_path = state_path + '.tmp'
+        await page.context.storage_state(path=temp_path)
+        os.replace(temp_path, state_path)
+
+        if changed or event != 'renewed':
+            log_token_event(event, token)
+        return True
+
+
+async def login_and_persist(page, previous_token):
+    """Проводит вход и сохраняет полученную сессию."""
+    global LOGIN_IN_PROGRESS
+    LOGIN_IN_PROGRESS = True
+    try:
+        await perform_login_steps(page)
+        await persist_login(page, previous_token)
+    finally:
+        LOGIN_IN_PROGRESS = False
+
+
+async def persist_login(page, previous_token, timeout_seconds=30):
+    """После входа ждёт, пока сайт получит новый токен, и сохраняет его."""
+    for _ in range(timeout_seconds * 2):
+        token = await read_browser_token(page)
+        if token and token != previous_token:
+            return await persist_session(page, event='login')
+        await asyncio.sleep(0.5)
+    print_timestamped("⚠️ После входа новый токен в браузере не появился, сессия не сохранена.")
+    return False
+
+
+def start_session_tracking(page):
+    """Следит за ответами сервера и фоном сохраняет продлённый токен. Возвращает фоновую задачу."""
+    last_alive_log = {'at': 0.0}
+    rejected = set()
+
+    async def on_response(response):
+        try:
+            if urlparse(response.url).hostname != API_HOST:
+                return
+            token = response.request.headers.get('token')
+            if not token or token.count('.') != 2:
+                return
+            if response.status == 401:
+                if token == OAUTH_TOKENS.get('access_token') and token not in rejected:
+                    rejected.add(token)
+                    log_token_event('rejected', token, path=urlparse(response.url).path)
+                return
+            if response.headers.get('new_token'):
+                await asyncio.sleep(0.5)  # даём сайту самому записать новый токен
+                await persist_session(page)
+            now = datetime.now().timestamp()
+            is_current = token == OAUTH_TOKENS.get('access_token') and not LOGIN_IN_PROGRESS
+            if response.status == 200 and is_current and now - last_alive_log['at'] >= ALIVE_LOG_INTERVAL_SECONDS:
+                last_alive_log['at'] = now
+                log_token_event('alive', token)
+        except Exception as e:
+            print_timestamped(f"⚠️ Ошибка отслеживания сессии: {e}")
+
+    async def sync_loop():
+        while not page.is_closed():
+            try:
+                await persist_session(page)
+            except Exception as e:
+                print_timestamped(f"⚠️ Не удалось сохранить сессию: {e}")
+            await asyncio.sleep(TOKEN_SYNC_INTERVAL_SECONDS)
+
+    page.on("response", on_response)
+    return asyncio.create_task(sync_loop())
+
+
+async def stop_session_tracking(page, sync_task):
+    """Останавливает фоновую задачу и напоследок сохраняет токен."""
+    if sync_task:
+        sync_task.cancel()
+        await asyncio.gather(sync_task, return_exceptions=True)
+    if page and not page.is_closed():
+        try:
+            await asyncio.wait_for(persist_session(page), timeout=10)
+        except Exception as e:
+            print_timestamped(f"⚠️ Не удалось сохранить сессию перед закрытием: {e}")
+
+
+async def check_session_validity(page, timeout_seconds=15):
     """
     Проверяет валидность текущей сессии на e-consul.gov.ua.
     Возвращает True, если сессия активна, False в противном случае.
-    """
-    try:
-        # ИСПРАВЛЕНИЕ: Использование try/except с wait_for вместо is_visible с таймаутом
-        try:
-            # Пытаемся найти элемент "Сессия закончилась" с небольшим таймаутом
-            await page.locator('text="Сесія закінчилася"').wait_for(state='visible', timeout=2000)
-            # Если wait_for успешен, значит элемент видим
-            print_timestamped("Обнаружено сообщение 'Сесія закінчилася'. Сессия невалидна.")
-            return False
-        except PlaywrightTimeoutError:
-            # Если элемента нет за 2 секунды - это хорошо, сессия не закончилась.
-            pass
-        except Exception as e:
-            # Обработка случаев, когда страница/браузер закрыты
-            if "closed" in str(e).lower() or "target" in str(e).lower():
-                print_timestamped(f"Страница или браузер закрыты при проверке сессии: {e}")
-                return False
-            raise e
 
-        logged_in_element_selector = '#main-container > div > div > header > div.jss44 > div > div.jss38 > a'
-        await page.locator(logged_in_element_selector).wait_for(state='visible', timeout=5000)
-        print_timestamped("Активный элемент профиля/навигации найден. Сессия валидна.")
-        return True
-    except PlaywrightTimeoutError:
-        print_timestamped("Авторизованный элемент не найден или таймаут. Сессия неактивна.")
+    Не опирается на классы вида jss44: они генерируются при сборке сайта и меняются.
+    Вход считается активным, если сайт показал кабинет, держит токен и не отправил на страницу входа.
+    """
+    confirmations = 0
+    try:
+        for _ in range(timeout_seconds * 2):
+            if page.is_closed():
+                print_timestamped("Страница закрыта, сессию проверить нельзя.")
+                return False
+            if urlparse(page.url).hostname == LOGIN_HOST:
+                print_timestamped("Сайт отправил на страницу входа. Сессия невалидна.")
+                return False
+            if await page.locator('text="Сесія закінчилася"').first.is_visible():
+                print_timestamped("Обнаружено сообщение 'Сесія закінчилася'. Сессия невалидна.")
+                return False
+            if await read_browser_token(page) and await page.locator('#main-container').first.is_visible():
+                confirmations += 1
+                # Три проверки подряд: сайт мог ещё не успеть получить отказ сервера
+                if confirmations >= 3:
+                    print_timestamped("Кабинет открыт, токен на месте. Сессия валидна.")
+                    return True
+            else:
+                confirmations = 0
+            await asyncio.sleep(0.5)
+        print_timestamped("Кабинет не открылся за отведённое время. Сессия неактивна.")
         return False
     except Exception as e:
-        if "closed" in str(e).lower() or "target" in str(e).lower():
-            print_timestamped(f"Страница или браузер закрыты при проверке сессии: {e}")
-            return False
         print_timestamped(f"Ошибка при проверке валидности сессии: {e}")
         return False
 
@@ -3917,6 +4130,9 @@ async def try_access(browser, page):
 
         if "id.e-consul.gov.ua" in current_url or not is_logged_in:
             print_timestamped("Сессия неактивна или истекла. Начинаю авторизацию.")
+            previous_token = OAUTH_TOKENS.get('access_token')
+            if previous_token:
+                log_token_event('login_required', previous_token)
             await send_telegram_message("Требуется повторная авторизация!", is_verbose=False)
             await send_telegram_message("Сессия неактивна. Начинаю авторизацию.", is_verbose=True)
 
@@ -3943,10 +4159,11 @@ async def try_access(browser, page):
                     raise Exception(f"Не удалось перейти на страницу авторизации после редиректа. Текущий URL: {page.url}")
 
             print_timestamped("Выполняю шаги авторизации (1-5).")
-            await perform_login_steps(page)
+            await login_and_persist(page, previous_token)
             return await perform_consular_steps(page)
         else:
             print_timestamped("Сессия активна. Пропускаю авторизацию.")
+            await persist_session(page, event='restored')
             await send_telegram_message("Сессия активна. Пропускаю авторизацию.", is_verbose=True)
             return await perform_consular_steps(page)
     except Exception as e:
@@ -4002,6 +4219,8 @@ async def main():
                     print_timestamped(line.strip())
         except Exception as e:
             print_timestamped(f"❌ Ошибка чтения лога ротации: {e}")
+        print_timestamped("⏱️ Сколько прожили сессии (token_lifetime.jsonl):")
+        show_session_lifetime()
         return
         
     if args.test_refresh:
@@ -4139,6 +4358,8 @@ async def main():
         playwright_instance = None
         browser = None
         context = None
+        page = None
+        session_sync_task = None
         result = None
 
         try:
@@ -4162,6 +4383,7 @@ async def main():
                 context = await browser.new_context(locale="uk-UA", user_agent=CONFIG['user_agent'], timezone_id="Europe/Kiev")
 
             page = await context.new_page()
+            session_sync_task = start_session_tracking(page)
             
             # �️ НАСТРОЙКА МОНИТОРИНГА СЕССИИ (если включен resilient-mode)
             if args.resilient_mode:
@@ -4237,6 +4459,7 @@ async def main():
             await asyncio.sleep(sleep_time)
 
         finally:
+            await stop_session_tracking(page, session_sync_task)
             if not (result and "Booking failed" in result):
                 try:
                     if context:
