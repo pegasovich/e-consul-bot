@@ -1,220 +1,220 @@
-# Архитектура
+# Architecture
 
-Документ описывает, как программы устроены на самом деле, включая части, которые написаны, но не подключены. Имена функций указаны, чтобы их можно было найти поиском.
+This document describes how the programs actually work, including parts that are written but not connected. Function names are given so you can find them by searching the code.
 
-- [Общая схема](#общая-схема)
-- [SlotVisitHelp.py: один пользователь](#slotvisithelppy-один-пользователь)
-- [Сессия и токен](#сессия-и-токен)
-- [booking_bot.py: несколько пользователей](#booking_botpy-несколько-пользователей)
-- [Файлы на диске](#файлы-на-диске)
-- [Известные ограничения](#известные-ограничения)
+- [Overview](#overview)
+- [SlotVisitHelp.py: single user](#slotvisithelppy-single-user)
+- [Session and token](#session-and-token)
+- [booking_bot.py: multiple users](#booking_botpy-multiple-users)
+- [Files on disk](#files-on-disk)
+- [Known limitations](#known-limitations)
 
-## Общая схема
+## Overview
 
 ```mermaid
 flowchart LR
-    U[Пользователь в Telegram] <--> T[Telegram Bot API]
-    T <--> B[Бот на Python, asyncio]
+    U[User in Telegram] <--> T[Telegram Bot API]
+    T <--> B[Python bot, asyncio]
     B <--> P[Playwright] <--> C[Google Chrome]
-    C <--> S[e-consul.gov.ua, кабинет]
-    C <--> I[id.e-consul.gov.ua, вход]
-    I <--> A[Дія, BankID или файл ключа]
-    B <--> D[(Файлы на диске)]
+    C <--> S[e-consul.gov.ua, user portal]
+    C <--> I[id.e-consul.gov.ua, sign-in]
+    I <--> A[Diia, BankID or key file]
+    B <--> D[(Files on disk)]
 ```
 
-Публичного API для записи бот не использует. Он работает с сайтом так же, как человек: открывает страницы, нажимает кнопки и читает текст. Поэтому главный источник поломок это изменения вёрстки сайта.
+The bot does not use a public booking API. It works with the site the way a person does: it opens pages, clicks buttons and reads text. Changes in the site's layout are therefore the main cause of breakage.
 
-| Слой | Чем сделан |
+| Layer | Built with |
 |---|---|
-| Управление сайтом | Playwright (async) и установленный Chrome |
-| Общение с пользователем | `python-telegram-bot` |
-| Настройки и секреты | `.env` через `python-dotenv` |
-| Хранение | JSON-файлы, базы данных нет |
+| Driving the site | Playwright (async) and installed Chrome |
+| Talking to the user | `python-telegram-bot` |
+| Settings and secrets | `.env` via `python-dotenv` |
+| Storage | JSON files, no database |
 
-Программы не импортируют друг друга. Общие у них только идеи, часть скопированной логики и папка `user_data_archives`, причём форматы внутри неё разные.
+The programs do not import each other. They share only ideas, some copied logic and the `user_data_archives` folder, and the formats inside that folder differ.
 
-## SlotVisitHelp.py: один пользователь
+## SlotVisitHelp.py: single user
 
-Один процесс, один браузер, один чат (`MY_TELEGRAM_ID`). Весь сценарий идёт последовательно, а ответы из Telegram бот сам забирает через `get_updates`.
+One process, one browser, one chat (`MY_TELEGRAM_ID`). The whole scenario runs sequentially, and the bot fetches Telegram replies itself through `get_updates`.
 
-### Главный цикл
+### Main loop
 
-`main()` загружает прошлые данные и токен и дальше в цикле запускает браузер и `try_access()`:
+`main()` loads the previous data and token, then repeatedly starts the browser and calls `try_access()`:
 
 ```mermaid
 flowchart TD
-    A[Запуск Chrome с сохранённой сессией] --> B{Сессия жива?<br/>check_session_validity}
-    B -- да --> F[Заявка и поиск слотов<br/>perform_consular_steps]
-    B -- нет, токен есть --> C[Подставить токен<br/>apply_oauth_session]
-    C -- помогло --> F
-    C -- нет --> D[Вход: login_and_persist]
-    B -- нет, токена нет --> D
+    A[Start Chrome with the saved session] --> B{Session alive?<br/>check_session_validity}
+    B -- yes --> F[Application and slot search<br/>perform_consular_steps]
+    B -- no, token exists --> C[Inject the token<br/>apply_oauth_session]
+    C -- worked --> F
+    C -- failed --> D[Sign-in: login_and_persist]
+    B -- no, no token --> D
     D --> F
-    F -- слот найден --> G[Бронирование<br/>book_available_slot]
-    G -- не удалось --> M[Ручной режим<br/>manual_mode]
-    F -- любая ошибка или сброс сессии --> A
+    F -- slot found --> G[Booking<br/>book_available_slot]
+    G -- failed --> M[Manual mode<br/>manual_mode]
+    F -- any error or session reset --> A
 ```
 
-Ошибки шагов ловит сама `try_access()`, поэтому после них цикл сразу запускает браузер заново, без паузы. Если слот нашёлся, но забронировать его не вышло, включается `manual_mode()`: браузер остаётся открытым, а команды вводятся в консоли.
+`try_access()` catches step errors itself, so after an error the loop restarts the browser immediately, without a pause. If a slot was found but could not be booked, `manual_mode()` starts: the browser stays open and commands are entered in the console.
 
-### Шаги сценария
+### Scenario steps
 
-| Шаг | Что происходит | Страница | Функция |
+| Step | What happens | Page | Function |
 |---|---|---|---|
-| 1 | Выбор способа входа. Дія и ключ завершаются на этом шаге | `id.e-consul.gov.ua` | `perform_login_steps` |
-| 2–5 | Только BankID: выбор monobank, QR в Telegram, согласие на передачу данных | `id.gov.ua`, `api.monobank.ua` | `perform_login_steps` |
-| 6 | Переход в «Запис на візит» | `/messages` → `/visits` | `perform_consular_steps` |
-| 7 | Создание новой заявки | `/visits` | — " — |
-| 8 | Пол и дата рождения | `/tasks/<id>/applicantInfo` | — " — |
-| 9 | Страна и консульство | `/tasks/<id>/placeOfVisitInfo` | — " — |
-| 10 | Услуга и получатель (сам заявитель или ребёнок) | `/tasks/<id>/consularServiceInfo` | — " — |
-| 11 | Поиск слотов по кругу | `/tasks/<id>/dateAndTimeVisitInfo` | — " — |
-| 12 | Выбор недели, времени и подтверждение | та же | `book_available_slot` |
+| 1 | Choosing the sign-in method. Diia and key file finish at this step | `id.e-consul.gov.ua` | `perform_login_steps` |
+| 2–5 | BankID only: choosing monobank, QR code in Telegram, consent to share data | `id.gov.ua`, `api.monobank.ua` | `perform_login_steps` |
+| 6 | Opening "Запис на візит" (Appointments) | `/messages` → `/visits` | `perform_consular_steps` |
+| 7 | Creating a new application | `/visits` | same |
+| 8 | Sex and date of birth | `/tasks/<id>/applicantInfo` | same |
+| 9 | Country and consulate | `/tasks/<id>/placeOfVisitInfo` | same |
+| 10 | Service and recipient (the applicant or a child) | `/tasks/<id>/consularServiceInfo` | same |
+| 11 | Searching for slots in a loop | `/tasks/<id>/dateAndTimeVisitInfo` | same |
+| 12 | Choosing the week and time, confirming | same page | `book_available_slot` |
 
-Ответы с шагов 1 и 8–10 копятся в словаре `USER_DATA`. Перед шагом 11 `save_user_data_archive()` сохраняет их в архив, и следующий запуск ничего не переспрашивает (если не указан `--new`).
+Answers from steps 1 and 8–10 are collected in the `USER_DATA` dictionary. Before step 11 `save_user_data_archive()` saves them to an archive, so the next run asks nothing again (unless `--new` is given).
 
-### Поиск и бронирование
+### Search and booking
 
-1. Бот ждёт, пока исчезнет надпись «Відбувається пошук активних слотів...».
-2. Если появилось «На жаль, зараз немає вільного часу», перезагружает страницу, ждёт 5 секунд и повторяет.
-3. Если надписи нет, проверяет, что в календаре есть вкладки месяцев. Без них это ложное срабатывание, и поиск продолжается.
-4. Идёт по месяцам, открывает первую неделю со свободными местами, берёт первый свободный слот и нажимает «Підтвердити».
-5. Присылает в Telegram результат и скриншоты.
+1. The bot waits until the message "Відбувається пошук активних слотів..." (Searching for active slots) disappears.
+2. If "На жаль, зараз немає вільного часу" (Unfortunately, no free time right now) appears, it reloads the page, waits 5 seconds and tries again.
+3. If the message is absent, it checks that the calendar has month tabs. Without them it is a false positive and the search continues.
+4. It goes through the months, opens the first week with free places, takes the first free slot and clicks "Підтвердити" (Confirm).
+5. It sends the result and screenshots to Telegram.
 
-Если сайт вернул на страницу услуги, бот нажимает «Далі» и продолжает. Если отправил на страницу входа, попытка прерывается, и главный цикл начинается заново.
+If the site returns to the service page, the bot clicks "Далі" (Next) and continues. If the site redirects to the sign-in page, the attempt is aborted and the main loop starts over.
 
-## Сессия и токен
+## Session and token
 
-### Как это работает на сайте
+### How it works on the site
 
-- После входа сайт хранит JWT в `localStorage['token']` на `e-consul.gov.ua` и передаёт его в заголовке `token` при запросах к `my.e-consul.gov.ua`.
-- Срок сохранённого токена, который удалось проверить (август 2025), 24 часа.
-- Код сайта умеет принимать продлённый токен: если в ответе есть заголовок `new_token`, страница заменяет им старый. Как часто сервер это делает и есть ли общий предел сессии, пока не измерено.
-- QR-код нужен только для входа. На срок сессии он не влияет.
+- After sign-in the site keeps a JWT in `localStorage['token']` on `e-consul.gov.ua` and sends it in the `token` header with requests to `my.e-consul.gov.ua`.
+- The token is valid for 24 hours (checked on the live site in December 2026).
+- The site's code can accept a renewed token: if a response has a `new_token` header, the page replaces the old token with it. How often the server does this, and whether a session has an overall limit, has not been measured yet.
+- The QR code is needed only to sign in. It does not affect how long the session lasts.
 
-### Что делает бот
+### What the bot does
 
 ```mermaid
 sequenceDiagram
-    participant S as Сервер
-    participant C as Страница в Chrome
-    participant B as Бот
-    participant D as Диск
-    C->>S: запрос с token
-    S-->>C: ответ с new_token
-    C->>C: localStorage['token'] = новый
-    B->>C: читает токен (по ответу и раз в 30 с)
-    B->>D: session_state.json и oauth_tokens.json
-    Note over B,D: после перезапуска бот продолжает с последним токеном
+    participant S as Server
+    participant C as Page in Chrome
+    participant B as Bot
+    participant D as Disk
+    C->>S: request with token
+    S-->>C: response with new_token
+    C->>C: localStorage['token'] = new token
+    B->>C: reads the token (on response and every 30 s)
+    B->>D: session_state.json and oauth_tokens.json
+    Note over B,D: after a restart the bot continues with the latest token
 ```
 
-| Функция | Роль |
+| Function | Role |
 |---|---|
-| `start_session_tracking` | Слушает ответы сервера и раз в 30 секунд сверяет токен |
-| `persist_session` | Пишет токен и состояние браузера на диск, если токен изменился |
-| `login_and_persist` | Проводит вход и ждёт новый токен. Фоновая запись в это время отключена |
-| `check_session_validity` | Решает, жива ли сессия |
-| `log_token_event`, `show_session_lifetime` | Ведут и показывают журнал сроков |
+| `start_session_tracking` | Listens to server responses and checks the token every 30 seconds |
+| `persist_session` | Writes the token and browser state to disk if the token changed |
+| `login_and_persist` | Performs the sign-in and waits for the new token. Background saving is off meanwhile |
+| `check_session_validity` | Decides whether the session is alive |
+| `log_token_event`, `show_session_lifetime` | Write and display the lifetime log |
 
-Бот сам токен не продлевает, он только не теряет то, что продлил сайт.
+The bot does not renew the token itself. It only makes sure that a token renewed by the site is not lost.
 
-Сессия считается живой, если три проверки подряд виден блок `#main-container`, в `localStorage` есть токен и сайт не отправил на `id.e-consul.gov.ua`. Классы вида `jss44` для этого не годятся: они создаются при сборке сайта и меняются.
+A session counts as alive if, three checks in a row, the `#main-container` block is visible, `localStorage` has a token and the site has not redirected to `id.e-consul.gov.ua`. Classes such as `jss44` are not suitable for this: they are generated when the site is built, and they change.
 
-### Журнал сроков
+### Lifetime log
 
-`active_keys_data/token_lifetime.jsonl`, по одной записи на событие. Самих токенов в нём нет, только отпечатки.
+`active_keys_data/token_lifetime.jsonl` has one record per event. It contains only token fingerprints, never the tokens.
 
-| Событие | Значение |
+| Event | Meaning |
 |---|---|
-| `login` | Новый вход |
-| `restored` | Перезапуск без нового входа |
-| `renewed` | Сайт получил новый токен |
-| `alive` | Сервер принимает токен (не чаще раза в час) |
-| `rejected` | Сервер ответил 401 |
-| `login_required` | Понадобился новый вход |
+| `login` | New sign-in |
+| `restored` | Restart without a new sign-in |
+| `renewed` | The site received a new token |
+| `alive` | The server accepts the token (at most once an hour) |
+| `rejected` | The server answered 401 |
+| `login_required` | A new sign-in was needed |
 
-Сводку печатает `python SlotVisitHelp.py --show-rotation-log`.
+`python SlotVisitHelp.py --show-rotation-log` prints a summary.
 
-## booking_bot.py: несколько пользователей
+## booking_bot.py: multiple users
 
-Один процесс обслуживает много чатов. Диалог ведёт `ConversationHandler`, а браузерную работу делают воркеры.
+One process serves many chats. `ConversationHandler` runs the dialogue, and workers do the browser work.
 
 ```mermaid
 flowchart LR
-    U1[Пользователь 1] --> H[Диалог настройки<br/>ConversationHandler]
-    U2[Пользователь 2] --> H
+    U1[User 1] --> H[Setup dialogue<br/>ConversationHandler]
+    U2[User 2] --> H
     H -->|finalize_setup| Q[(task_queue)]
-    Q --> W1[Воркер 1]
-    Q --> W2[Воркер 2]
-    Q --> W3[Воркер 3]
-    W1 & W2 & W3 --> R[run_booking_session<br/>отдельный профиль Chrome]
+    Q --> W1[Worker 1]
+    Q --> W2[Worker 2]
+    Q --> W3[Worker 3]
+    W1 & W2 & W3 --> R[run_booking_session<br/>separate Chrome profile]
 ```
 
-**Настройка.** По `/book_new` бот спрашивает способ входа, при выборе ключа файл и пароль, затем пол, дату рождения, страну, консульство, услугу и получателя. `/book` запускает поиск с данными прошлого раза. Готовое задание попадает в `task_queue`.
+**Setup.** On `/book_new` the bot asks for the sign-in method, for the file and password if a key is chosen, then for sex, date of birth, country, consulate, service and recipient. `/book` starts a search with the previous data. The finished task goes into `task_queue`.
 
-**Воркеры.** На старте их 3 (`WORKER_COUNT`). Если в очереди больше двух заданий, `auto_scale_workers` может добавлять новых, до 10. Воркер берёт задание и вызывает `run_booking_session`.
+**Workers.** There are 3 at start (`WORKER_COUNT`). If more than two tasks are queued, `auto_scale_workers` can add more, up to 10. A worker takes a task and calls `run_booking_session`.
 
-**Результат запуска.** `run_booking_session` возвращает `BookingResult`. Запуск повторяется, только если кнопка «Підтвердити» точно не нажималась, иначе бот мог бы занять второй слот.
+**Run result.** `run_booking_session` returns a `BookingResult`. A run is repeated only if "Підтвердити" (Confirm) was definitely not clicked, otherwise the bot could take a second slot.
 
-| Результат | Когда | Что делает воркер (`process_user_task`) |
+| Result | When | What the worker does (`process_user_task`) |
 |---|---|---|
-| `SUCCESS` | Сайт подтвердил запись | Завершает задание |
-| `UNCONFIRMED` | «Підтвердити» нажата, но ответ сайта не распознан | Завершает задание. Бот просит проверить «Мої візити» |
-| `SESSION_PAUSED` | Сессия на паузе | Берёт следующего пользователя |
-| `AUTH_REQUIRED` | Нужен вход человека | Завершает задание |
-| `FAILED` | Не вышло, но подтверждения не было | Повторяет, всего до 3 запусков (`MAX_SESSION_RESTARTS`) |
-| Незнакомый | Такого быть не должно | Завершает задание и пишет ошибку в лог |
+| `SUCCESS` | The site confirmed the booking | Finishes the task |
+| `UNCONFIRMED` | Confirm was clicked but the site's answer was not recognised | Finishes the task. The bot asks the user to check "Мої візити" (My visits) |
+| `SESSION_PAUSED` | The session is paused | Takes the next user |
+| `AUTH_REQUIRED` | A person has to sign in | Finishes the task |
+| `FAILED` | It did not work, but nothing was confirmed | Repeats, up to 3 runs in total (`MAX_SESSION_RESTARTS`) |
+| Unknown | Should not happen | Finishes the task and logs an error |
 
-`SessionResetException` (сайт увёл со страницы слотов) обрабатывается как `FAILED`.
+`SessionResetException` (the site left the slots page) is treated as `FAILED`.
 
-**Пауза и ротация.** Если после 3 перезагрузок слотов нет, а в системе есть другие пользователи, `save_browser_session` откладывает сессию в `paused_sessions`. Браузер остаётся открытым. Через 3 минуты (`SESSION_RETRY_INTERVAL`) свободный воркер забирает её, заново открывает ту же страницу слотов и продолжает без входа. Если вход за это время истёк, с ключом бот входит сам, для Дії и BankID просит войти снова. На паузе может быть до 5 сессий: шестая закрывает самую старую, а её задание возвращается в очередь.
+**Pause and rotation.** If there are no slots after 3 reloads and there are other users in the system, `save_browser_session` puts the session into `paused_sessions`. The browser stays open. After 3 minutes (`SESSION_RETRY_INTERVAL`) a free worker picks it up, reopens the same slots page and continues without signing in. If the sign-in has expired by then, the bot signs in again by itself with a key file, and asks the user to sign in for Diia and BankID. Up to 5 sessions can be paused: a sixth closes the oldest one, whose task returns to the queue.
 
-**Отмена.** `/cancel` и кнопка «❌ Скасувати завдання» убирают задание из очереди, прерывают идущий поиск и закрывают браузер, в том числе на паузе. Исключение: если «Підтвердити» уже нажата, запрос ушёл на сайт, поэтому бот отказывает в отмене и дожидается результата. Закрытие браузера иногда занимает до 30 секунд. Если сразу после отмены отправить `/book`, новый поиск начнётся, когда прежний браузер закроется.
+**Cancelling.** `/cancel` and the "❌ Скасувати завдання" (Cancel task) button remove the task from the queue, stop a running search and close the browser, even if it is paused. The exception: once Confirm has been clicked, the request has gone to the site, so the bot refuses to cancel and waits for the result. Closing the browser sometimes takes up to 30 seconds. If `/book` is sent right after a cancel, the new search starts when the previous browser has closed.
 
-**Вход.** С ключом бот входит сам (`auto_reauth_with_key`). С Дією и BankID он открывает окно браузера на компьютере, где запущен, и 5 минут ждёт, пока там войдут. QR в Telegram эта программа не отправляет, а прошлый профиль перед входом удаляет, поэтому QR нужен при каждом новом запуске. После любого входа `open_slots_page` создаёт заявку и заполняет её до страницы слотов.
+**Sign-in.** With a key file the bot signs in by itself (`auto_reauth_with_key`). For Diia and BankID it opens a browser window on the computer it runs on and waits 5 minutes for someone to sign in there. This program does not send the QR code to Telegram, and it deletes the previous profile before signing in, so a QR code is needed on every new run. After any sign-in `open_slots_page` creates an application and fills it in up to the slots page.
 
-**Ошибки сети.** `is_network_error` отличает сбой связи от остальных ошибок, `retry_network_operation` повторяет действие до 3 раз. Если не помогло, а страница слотов уже была открыта, сессия уходит на паузу вместе с браузером. Если до неё не дошли, браузер закрывается, а задание возвращается в очередь.
+**Network errors.** `is_network_error` tells connection failures from other errors, and `retry_network_operation` repeats an action up to 3 times. If that does not help and the slots page was already open, the session is paused together with its browser. If it was not reached yet, the browser is closed and the task returns to the queue.
 
-**Справочники.** Страны, консульства и услуги берутся из `countries_data.json`. Администратор обновляет их командой `/update_lists`: бот открывает браузер, ждёт входа и собирает списки с сайта.
+**Reference data.** Countries, consulates and services come from `countries_data.json`. The administrator updates them with `/update_lists`: the bot opens a browser, waits for sign-in and collects the lists from the site.
 
-**Поддержка.** Обычные сообщения пользователей пересылаются администратору (`OWNER_TELEGRAM_ID`), а его ответ на пересланное сообщение уходит обратно пользователю.
+**Support.** Ordinary user messages are forwarded to the administrator (`OWNER_TELEGRAM_ID`), and a reply to a forwarded message goes back to the user.
 
-## Файлы на диске
+## Files on disk
 
-Всё, кроме `countries_data.json`, исключено из Git.
+Everything except `countries_data.json` is excluded from Git.
 
-| Путь | Кто пишет | Что внутри |
+| Path | Written by | Contents |
 |---|---|---|
-| `.env` | вы | Токены ботов и ID |
-| `sessions_data/session_state.json` | SlotVisitHelp | Cookies и `localStorage`, по сути открытая сессия |
-| `active_keys_data/oauth_tokens.json` | SlotVisitHelp | Текущий токен, его срок и время входа |
-| `active_keys_data/token_lifetime.jsonl` | SlotVisitHelp | Журнал сроков сессий |
-| `active_keys_data/refresh_audit.jsonl` | SlotVisitHelp | Отпечатки сменявшихся токенов |
-| `active_keys_data/<process-id>/` | SlotVisitHelp | Рабочая копия файла ключа |
-| `user_data_archives/<время>_process_<id>/` | SlotVisitHelp | Данные заявки, **ключ и пароль в открытом виде** |
-| `user_data_archives/<telegram-id>/` | booking_bot | То же для каждого пользователя |
-| `user_keys/` | booking_bot | Присланные файлы ключей |
-| `browser_profiles/<telegram-id>/` | booking_bot | Профили Chrome |
-| `persistent_sessions/<telegram-id>/` | booking_bot | Cookies и `localStorage` на время паузы, только при входе по ключу. По сути открытая сессия |
-| `screenshots_data/` | обе | Скриншоты, на них бывают личные данные |
-| `bot_activity.log` | booking_bot | Лог. В адресах запросов есть токен Telegram-бота |
-| `countries_data.json` | booking_bot | Справочник стран, консульств и услуг |
+| `.env` | you | Bot tokens and IDs |
+| `sessions_data/session_state.json` | SlotVisitHelp | Cookies and `localStorage`, effectively an open session |
+| `active_keys_data/oauth_tokens.json` | SlotVisitHelp | Current token, its expiry and the sign-in time |
+| `active_keys_data/token_lifetime.jsonl` | SlotVisitHelp | Session lifetime log |
+| `active_keys_data/refresh_audit.jsonl` | SlotVisitHelp | Fingerprints of replaced tokens |
+| `active_keys_data/<process-id>/` | SlotVisitHelp | Working copy of the key file |
+| `user_data_archives/<time>_process_<id>/` | SlotVisitHelp | Application details, **key and password in plain text** |
+| `user_data_archives/<telegram-id>/` | booking_bot | The same for each user |
+| `user_keys/` | booking_bot | Key files sent by users |
+| `browser_profiles/<telegram-id>/` | booking_bot | Chrome profiles |
+| `persistent_sessions/<telegram-id>/` | booking_bot | Cookies and `localStorage` during a pause, key file sign-in only. Effectively an open session |
+| `screenshots_data/` | both | Screenshots, which may show personal data |
+| `bot_activity.log` | booking_bot | Log. Request URLs in it contain the Telegram bot token |
+| `countries_data.json` | booking_bot | Countries, consulates and services |
 
-## Известные ограничения
+## Known limitations
 
 ### SlotVisitHelp.py
 
-- **Шаг 7 зависит от текста кнопки.** Бот ищет «Записатись на візит» или «Записатися на візит». Если сайт её переименует или откроется на другом языке, шаг не пройдёт.
-- **После ошибок нет паузы.** В `main()` предусмотрены паузы 15 и 60–300 секунд и ручной режим после трёх ошибок подряд, но `try_access()` перехватывает исключения раньше. На деле это срабатывает только при сбоях вне её, например если не запустился Chrome. При постоянной ошибке бот будет перезапускаться по кругу.
-- **`--proactive-refresh`, `--test-refresh` и похожие режимы обращаются к угаданным адресам** (`/api/auth/refresh` и другие). В основном коде сайта таких адресов нет, раньше они отвечали 403.
-- **`--safe-hours-only` вместе с `--resilient-mode` завершается ошибкой:** `get_safe_hours_window()` возвращает `True` или `False`, а вызывающий код ждёт словарь. Сами «безопасные часы» это предположение, а не правила сайта.
-- **Не вызываются:** `resilient_session_check`, `wait_for_safe_window`, `calculate_session_budget`, `schedule_token_maintenance`.
-- **Сохранение продлённого токена проверено только на имитации сайта**, на настоящем е-Консуле ещё нет.
+- **Step 7 depends on the button text.** The bot looks for "Записатись на візит" or "Записатися на візит" (Book a visit). If the site renames the button or opens in another language, the step fails.
+- **There is no pause after errors.** `main()` has pauses of 15 and 60–300 seconds and a manual mode after three errors in a row, but `try_access()` catches exceptions earlier. In practice they apply only to failures outside it, for example if Chrome did not start. With a persistent error the bot keeps restarting in a loop.
+- **`--proactive-refresh`, `--test-refresh` and similar modes call guessed addresses** (`/api/auth/refresh` and others). The site's main code has no such addresses, and they used to answer 403.
+- **`--safe-hours-only` together with `--resilient-mode` crashes:** `get_safe_hours_window()` returns `True` or `False`, while the caller expects a dictionary. The "safe hours" themselves are an assumption, not a rule of the site.
+- **Never called:** `resilient_session_check`, `wait_for_safe_window`, `calculate_session_budget`, `schedule_token_maintenance`.
+- **Saving a renewed token has been tested only on a simulated site.** A renewal has not been observed on the live e-Consul yet.
 
 ### booking_bot.py
 
-- **Пауза включается, даже когда есть свободные воркеры.** Бот смотрит, есть ли другие пользователи, а не ждут ли они воркера. Поэтому при двух пользователях и трёх воркерах оба ищут с перерывами по 3 минуты.
-- **Распознавание результата, пауза, отмена и вход по ключу проверены только на имитации сайта**, на настоящем е-Консуле ещё нет.
-- **Лимит 45 минут на пользователя не действует:** `check_worker_timeouts` не вызывается. `priority_queue` тоже не используется.
-- **Очередь и сессии на паузе живут в памяти** и при перезапуске теряются.
-- **Сохранение продлённого токена** из `SlotVisitHelp.py` сюда не перенесено.
+- **Sessions are paused even when workers are free.** The bot checks whether there are other users, not whether they are waiting for a worker. With two users and three workers, both searches therefore run with 3-minute breaks.
+- **Result recognition, pausing, cancelling and key file sign-in have been tested only on a simulated site**, not on the live e-Consul.
+- **The 45-minute limit per user does not work:** `check_worker_timeouts` is never called. `priority_queue` is not used either.
+- **The queue and paused sessions live in memory** and are lost on restart.
+- **Saving a renewed token** has not been ported here from `SlotVisitHelp.py`.

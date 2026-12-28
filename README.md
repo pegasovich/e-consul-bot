@@ -1,57 +1,59 @@
-# Бот записи на приём в консульство (е-Консул)
+# e-Consul appointment bot
 
-Бот входит в кабинет [e-consul.gov.ua](https://e-consul.gov.ua), заполняет заявку, следит за свободными слотами и бронирует первый найденный. Управляется через Telegram, сайтом управляет через Playwright и обычный Chrome.
+The bot signs in to [e-consul.gov.ua](https://e-consul.gov.ua), the online portal of Ukrainian consulates, fills in an application, watches for free appointment slots and books the first one it finds. You control it through Telegram. It drives the site with Playwright and regular Google Chrome.
 
-В репозитории две независимые программы:
+The repository contains two independent programs:
 
-| Программа | Для кого | Состояние |
+| Program | For | Status |
 |---|---|---|
-| `SlotVisitHelp.py` | Один пользователь, один браузер | Основная |
-| `booking_bot.py` | Несколько пользователей, очередь и воркеры | Экспериментальная, есть [известные ошибки](ARCHITECTURE.md#известные-ограничения) |
+| `SlotVisitHelp.py` | One user, one browser | Main |
+| `booking_bot.py` | Several users, a queue and workers | Experimental, see [known limitations](ARCHITECTURE.md#known-limitations) |
 
-Как всё устроено внутри: [ARCHITECTURE.md](ARCHITECTURE.md).
+How it works inside: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Запуск
+The bot's Telegram messages and the code comments are in Russian and Ukrainian.
 
-Нужны Python 3.10+ (проверено на 3.13) и установленный Google Chrome.
+## Getting started
+
+You need Python 3.10+ (tested on 3.13) and Google Chrome.
 
 ```powershell
 pip install playwright python-telegram-bot python-dotenv
 ```
 
-Создайте рядом с программами файл `.env`:
+Create a `.env` file next to the programs:
 
 ```ini
-PROD_BOT_TOKEN=токен бота для SlotVisitHelp.py
-MY_TELEGRAM_ID=ваш ID в Telegram
-DEV_BOT_TOKEN=токен бота для booking_bot.py
-OWNER_TELEGRAM_ID=ID администратора booking_bot.py
+PROD_BOT_TOKEN=bot token for SlotVisitHelp.py
+MY_TELEGRAM_ID=your Telegram ID
+DEV_BOT_TOKEN=bot token for booking_bot.py
+OWNER_TELEGRAM_ID=Telegram ID of the booking_bot.py administrator
 ```
 
-Запустите основного бота:
+Start the main bot:
 
 ```powershell
 python SlotVisitHelp.py
 ```
 
-Бот спросит в Telegram способ входа и данные заявки. При входе через Дію или BankID он пришлёт QR-код, его нужно подтвердить в приложении.
+The bot asks for the sign-in method and the application details in Telegram. For Diia or BankID it sends a QR code that you confirm in the app.
 
-> Если бот найдёт свободный слот, он сразу его забронирует, без дополнительного вопроса.
+> When the bot finds a free slot, it books it immediately without asking again.
 
-## Параметры `SlotVisitHelp.py`
+## `SlotVisitHelp.py` options
 
-| Параметр | Что делает |
+| Option | What it does |
 |---|---|
-| `--new` | Спросить данные заявки заново, не брать из прошлого запуска |
-| `--headless` | Запустить браузер без окна |
-| `--manual-mode` | Показывать окно браузера и не закрывать его после завершения, для отладки |
-| `--verbose-telegram` | Присылать в Telegram каждый шаг |
-| `--show-rotation-log` | Показать, сколько прожили сессии и как менялись токены |
-| `--check-tokens` | Показать состояние сохранённого токена |
-| `--process-id ИМЯ` | Имя процесса в логах и папках |
+| `--new` | Ask for the application details again instead of reusing the previous ones |
+| `--headless` | Run the browser without a window |
+| `--manual-mode` | Show the browser window and keep it open at the end, for debugging |
+| `--verbose-telegram` | Report every step in Telegram |
+| `--show-rotation-log` | Show how long sessions lasted and how tokens changed |
+| `--check-tokens` | Show the state of the saved token |
+| `--process-id NAME` | Process name used in logs and folders |
 
-Остальные параметры (`--resilient-mode`, `--proactive-refresh`, `--safe-hours-only`, `--test-*`, `--wait-until-expired`) экспериментальные. Что с ними не так, описано в [ограничениях](ARCHITECTURE.md#известные-ограничения).
+The other options (`--resilient-mode`, `--proactive-refresh`, `--safe-hours-only`, `--test-*`, `--wait-until-expired`) are experimental. Their problems are described in [known limitations](ARCHITECTURE.md#known-limitations).
 
-## Что хранится на диске
+## Data stored on disk
 
-Рядом с программой лежат токены сессии, данные заявок, а при входе по ключу ещё и файл ключа с паролем в открытом виде. Эти папки внесены в `.gitignore`. Не публикуйте их и не кладите в общие облачные папки: ключ с паролем позволяет подписывать документы от имени владельца.
+The program folder holds session tokens and application details. If you sign in with a key file, it also holds that file and its password in plain text. These folders are listed in `.gitignore`. Do not publish them or put them in shared cloud folders: anyone with the key and the password can sign documents on the owner's behalf.
